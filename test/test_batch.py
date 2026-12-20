@@ -12,7 +12,7 @@ Covers:
 
 import array
 import random
-import sys
+import sysconfig
 
 import pytest
 from hexhamming import (
@@ -28,6 +28,11 @@ from hexhamming import (
     hamming_distances_bytes_into,
     hamming_distances_bytes_packed,
     set_algo,
+)
+
+FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+requires_writable = pytest.mark.skipif(
+    FREE_THREADED, reason="writable exports require a GIL build"
 )
 
 
@@ -64,6 +69,10 @@ def test_pairwise_matches_oracle_random(width):
 def test_pairwise_empty_batch():
     assert hamming_distances_bytes(b"", b"", 16) == []
     assert hamming_distances_bytes_packed(b"", b"", 16) == b""
+
+
+@requires_writable
+def test_pairwise_into_empty_batch():
     out = bytearray(0)
     assert hamming_distances_bytes_into(b"", b"", 16, out) == 0
     assert bytes(out) == b""
@@ -92,6 +101,7 @@ def test_pairwise_packed_matches_list():
     assert parsed == dists
 
 
+@requires_writable
 def test_pairwise_into_matches_packed():
     width = 32
     count = 7
@@ -105,6 +115,7 @@ def test_pairwise_into_matches_packed():
     assert parsed == dists
 
 
+@requires_writable
 def test_pairwise_into_rejects_readonly():
     width = 16
     count = 3
@@ -114,6 +125,7 @@ def test_pairwise_into_rejects_readonly():
         hamming_distances_bytes_into(a, b, width, bytes(count * 8))
 
 
+@requires_writable
 def test_pairwise_into_rejects_wrong_size():
     width = 16
     count = 3
@@ -125,6 +137,7 @@ def test_pairwise_into_rejects_wrong_size():
         hamming_distances_bytes_into(a, b, width, bytearray(count * 8 + 1))
 
 
+@requires_writable
 def test_pairwise_into_rejects_noncontiguous_output():
     width = 16
     count = 4
@@ -137,6 +150,7 @@ def test_pairwise_into_rejects_noncontiguous_output():
         hamming_distances_bytes_into(a, b, width, mv)
 
 
+@requires_writable
 def test_pairwise_into_accepts_unaligned_memoryview():
     # Provide an intentionally unaligned writable byte view: slice a byte off
     # the front of a larger backing buffer. Writes must be safe regardless of
@@ -156,6 +170,7 @@ def test_pairwise_into_accepts_unaligned_memoryview():
     assert parsed == dists
 
 
+@requires_writable
 def test_pairwise_into_accepts_live_writable_alias():
     width = 16
     count = 5
@@ -167,6 +182,7 @@ def test_pairwise_into_accepts_live_writable_alias():
     assert bytes(alias) == hamming_distances_bytes_packed(a, b, width)
 
 
+@requires_writable
 def test_pairwise_into_rejects_overlapping_input():
     backing = bytearray(range(20))
     a = memoryview(backing)[:16]
@@ -321,6 +337,7 @@ def test_packed_all_sparse_parity_with_list():
     assert parsed == list_result
 
 
+@requires_writable
 def test_into_all_matches_packed():
     width = 16
     count = 64
@@ -336,6 +353,7 @@ def test_into_all_matches_packed():
     assert bytes(i_out[: n * 4]) == bytes(i_bytes)
 
 
+@requires_writable
 def test_into_all_rejects_readonly_buffers():
     width = 16
     catalog = _random_bytes(width * 8, 101)
@@ -350,6 +368,7 @@ def test_into_all_rejects_readonly_buffers():
         )
 
 
+@requires_writable
 def test_into_all_rejects_short_buffers():
     width = 16
     catalog = _random_bytes(width * 8, 111)
@@ -364,6 +383,7 @@ def test_into_all_rejects_short_buffers():
         )
 
 
+@requires_writable
 def test_into_all_accepts_unaligned_memoryview():
     width = 16
     count = 16
@@ -380,6 +400,7 @@ def test_into_all_accepts_unaligned_memoryview():
     assert bytes(i_view[: n * 4]) == bytes(i_bytes)
 
 
+@requires_writable
 def test_into_all_rejects_overlapping_outputs():
     catalog = bytes(range(64))
     query = bytes(16)
@@ -394,6 +415,7 @@ def test_into_all_rejects_overlapping_outputs():
         )
 
 
+@requires_writable
 def test_into_all_accepts_live_writable_aliases():
     width = 16
     count = 16
@@ -409,6 +431,7 @@ def test_into_all_accepts_live_writable_aliases():
     assert bytes(i_alias[: n * 4]) == bytes(i_bytes)
 
 
+@requires_writable
 def test_into_all_rejects_overlapping_input():
     catalog = bytearray(range(64))
     query = bytes(16)
@@ -423,7 +446,7 @@ def test_into_all_rejects_overlapping_input():
 
 
 @pytest.mark.skipif(
-    not hasattr(sys, "_is_gil_enabled") or sys._is_gil_enabled(),
+    not FREE_THREADED,
     reason="requires free-threaded Python",
 )
 def test_writable_into_apis_rejected_without_gil():
@@ -450,3 +473,34 @@ def test_pairwise_accepts_bytearray_and_memoryview_and_array():
     aa = array.array("B", a)
     bb = array.array("B", b)
     assert hamming_distances_bytes(aa, bb, width) == expected
+
+
+def test_pairwise_native_unsigned_byte_format():
+    a = memoryview(b"\x00\xff").cast("@B")
+    assert hamming_distances_bytes(a, bytes(2), 1) == [0, 8]
+    assert hamming_distances_bytes_packed(a, bytes(2), 1) == (
+        bytes(8) + (8).to_bytes(8, "little")
+    )
+
+
+@pytest.mark.parametrize("width", [8, 16, 20, 32, 64])
+def test_compact_output_crosses_parallel_and_tail_boundaries(width):
+    count = (1 << 20) // width + 7
+    records = bytearray(b"\xff" * (width * count))
+    query = bytes(width)
+    indices = [0, 4096 // width, count // 2, count - 1]
+    for i in indices:
+        records[i * width : (i + 1) * width] = query
+    expected = (
+        bytes(2 * len(indices)),
+        b"".join(i.to_bytes(4, "little") for i in indices),
+    )
+    assert check_bytes_arrays_all_within_dist_packed(records, query, 0) == expected
+    if not FREE_THREADED:
+        d = bytearray(b"\xff" * (count * 2))
+        i = bytearray(b"\xff" * (count * 4))
+        n = check_bytes_arrays_all_within_dist_into(records, query, 0, d, i)
+        assert n == len(indices)
+        assert (d[: 2 * n], i[: 4 * n]) == expected
+        assert d[2 * n :] == b"\xff" * (2 * (count - n))
+        assert i[4 * n :] == b"\xff" * (4 * (count - n))

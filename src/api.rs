@@ -39,14 +39,35 @@ pub(crate) struct ArrayScanner {
 }
 
 #[inline]
-pub(crate) fn select_array_scanner_for_width(width: usize) -> Option<ArrayScanner> {
+pub(crate) fn block_backend(width: usize) -> Option<u8> {
+    if !matches!(width, 8 | 16 | 32 | 64) {
+        return None;
+    }
+    let algo = CURRENT_ALGO.load(Ordering::Relaxed);
     #[cfg(target_arch = "aarch64")]
-    {
-        let algo = CURRENT_ALGO.load(Ordering::Relaxed);
-        if algo != ALGO_NATIVE && algo != ALGO_NEON {
-            return None;
+    if matches!(algo, ALGO_NATIVE | ALGO_NEON) {
+        return Some(ALGO_NEON);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("popcnt") {
+        if matches!(algo, ALGO_NATIVE | ALGO_AVX512)
+            && is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512vpopcntdq")
+        {
+            return Some(ALGO_AVX512);
         }
+        if matches!(algo, ALGO_NATIVE | ALGO_AVX2) && is_x86_feature_detected!("avx2") {
+            return Some(ALGO_AVX2);
+        }
+    }
+    None
+}
 
+#[inline]
+pub(crate) fn select_array_scanner_for_width(width: usize) -> Option<ArrayScanner> {
+    let backend = block_backend(width)?;
+    #[cfg(target_arch = "aarch64")]
+    if backend == ALGO_NEON {
         return match width {
             8 => Some(ArrayScanner {
                 first: crate::neon_block::array_first_8,
@@ -74,17 +95,8 @@ pub(crate) fn select_array_scanner_for_width(width: usize) -> Option<ArrayScanne
 
     #[cfg(target_arch = "x86_64")]
     {
-        // Only opt in to the AVX-512 block scanners when the user hasn't
-        // explicitly requested a narrower or scalar backend, and only when the
-        // host supports VPOPCNTDQ (every AVX-512 BITALG CPU does). Explicit
-        // "classic"/"sse"/"avx2" keep their own paths.
-        let algo = CURRENT_ALGO.load(Ordering::Relaxed);
-        if (algo == ALGO_NATIVE || algo == ALGO_AVX512)
-            && is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512vpopcntdq")
-            && is_x86_feature_detected!("popcnt")
-        {
-            let scanner = match width {
+        if backend == ALGO_AVX512 {
+            return match width {
                 8 => Some(ArrayScanner {
                     first: crate::x86_simd::array_first_avx512_8_dispatch,
                     best: crate::x86_simd::array_best_avx512_8_dispatch,
@@ -107,14 +119,8 @@ pub(crate) fn select_array_scanner_for_width(width: usize) -> Option<ArrayScanne
                 }),
                 _ => None,
             };
-            if scanner.is_some() || algo == ALGO_AVX512 {
-                return scanner;
-            }
         }
-        if (algo == ALGO_NATIVE || algo == ALGO_AVX2)
-            && is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("popcnt")
-        {
+        if backend == ALGO_AVX2 {
             return match width {
                 8 => Some(ArrayScanner {
                     first: crate::x86_simd::array_first_avx2_8_dispatch,
@@ -139,14 +145,8 @@ pub(crate) fn select_array_scanner_for_width(width: usize) -> Option<ArrayScanne
                 _ => None,
             };
         }
-        None
     }
-
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        let _ = width;
-        None
-    }
+    None
 }
 
 /// One fixed-width scan (query, threshold and the kernels for its width),
@@ -554,8 +554,7 @@ pub fn set_algorithm(algo_name: &str) -> Result<(), &'static str> {
         "avx512" | "avx-512" => {
             #[cfg(target_arch = "x86_64")]
             {
-                if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512bitalg")
-                {
+                if crate::has_avx512_bitalg() {
                     CURRENT_ALGO.store(ALGO_AVX512, Ordering::Relaxed);
                     return Ok(());
                 }

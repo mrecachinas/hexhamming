@@ -18,7 +18,7 @@
 //! forked child gets a fresh pool.
 
 use std::any::Any;
-use std::mem::MaybeUninit;
+use std::cell::UnsafeCell;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -358,7 +358,7 @@ pub(crate) fn plan_items(items: usize, bytes_per_item: usize, min_bytes: usize) 
 }
 
 /// Result slots written by exactly one chunk each.
-struct Slots<R>(Vec<MaybeUninit<R>>);
+struct Slots<R>(Vec<UnsafeCell<Option<R>>>);
 
 // SAFETY: every slot is written by exactly one chunk and read only after the
 // job has completed.
@@ -366,23 +366,21 @@ unsafe impl<R: Send> Sync for Slots<R> {}
 
 impl<R> Slots<R> {
     fn new(len: usize) -> Self {
-        let mut slots = Vec::with_capacity(len);
-        slots.resize_with(len, MaybeUninit::uninit);
-        Self(slots)
+        // Options drop completed results if another chunk panics.
+        Self((0..len).map(|_| UnsafeCell::new(None)).collect())
     }
 
     /// SAFETY: each index must be written exactly once, and not concurrently
     /// with reads.
     unsafe fn write(&self, index: usize, value: R) {
-        (self.0.as_ptr().add(index) as *mut MaybeUninit<R>)
-            .as_mut()
-            .unwrap_unchecked()
-            .write(value);
+        *self.0[index].get() = Some(value);
     }
 
-    /// SAFETY: every slot must have been written.
-    unsafe fn into_vec(self) -> Vec<R> {
-        self.0.into_iter().map(|slot| slot.assume_init()).collect()
+    fn into_vec(self) -> Vec<R> {
+        self.0
+            .into_iter()
+            .map(|slot| slot.into_inner().expect("missing chunk result"))
+            .collect()
     }
 }
 
@@ -395,9 +393,7 @@ where
     let slots = Slots::new(chunks);
     // SAFETY: chunk indices are claimed exactly once each.
     for_each_chunk(chunks, &|chunk| unsafe { slots.write(chunk, f(chunk)) });
-    // SAFETY: `for_each_chunk` returns only after every chunk ran (a panic
-    // unwinds past this point instead).
-    unsafe { slots.into_vec() }
+    slots.into_vec()
 }
 
 /// The result of the lowest-numbered chunk for which `f` returns `Some`.
@@ -468,15 +464,17 @@ mod tests {
 
     #[test]
     fn panics_propagate_and_the_pool_stays_usable() {
+        let guard = std::sync::Arc::new(());
         let result = std::panic::catch_unwind(|| {
             map_chunks(64, |chunk| {
                 if chunk == 37 {
                     panic!("chunk 37");
                 }
-                chunk
+                guard.clone()
             })
         });
         let payload = result.expect_err("panic must reach the caller");
+        assert_eq!(std::sync::Arc::strong_count(&guard), 1);
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"chunk 37"));
         assert_eq!(map_chunks(64, |c| c + 1), (1..=64).collect::<Vec<_>>());
     }

@@ -12,6 +12,7 @@ Usage: python scripts/pgo_train.py [module] [--rounds N]
 import argparse
 import importlib
 import random
+import sysconfig
 import time
 
 
@@ -61,7 +62,8 @@ def main():
     index_records = rng.randbytes(8 * 200_000)
     indexed = h.Catalog(index_records, 8, index=True)
     linear = h.Catalog(catalogs[(16, 16384)][0], 16)
-    out = bytearray(8 * 8192)
+    writable = not sysconfig.get_config_var("Py_GIL_DISABLED")
+    out = bytearray(8 * 2048)
     distances_out = bytearray(2 * 16384)
     indices_out = bytearray(4 * 16384)
 
@@ -101,10 +103,9 @@ def main():
                 a, b = pair_a[: width * 2048], pair_b[: width * 2048]
                 h.hamming_distances_bytes(a, b, width)
                 h.hamming_distances_bytes_packed(a, b, width)
-            try:
-                for width in (8, 16, 20, 32, 64):
-                    a, b = pair_a[: width * 2048], pair_b[: width * 2048]
+                if writable:
                     h.hamming_distances_bytes_into(a, b, width, out)
+            if writable:
                 h.check_bytes_arrays_all_within_dist_into(
                     catalogs[(16, 16384)][0],
                     queries[:16],
@@ -112,22 +113,22 @@ def main():
                     distances_out,
                     indices_out,
                 )
-            except ValueError:
-                pass  # writable `_into` APIs are unavailable on free-threaded builds
         catalog = catalogs[(16, 16384)][0]
         for max_dist in (0, 8, 40):
             h.check_bytes_arrays_first_many_within_dist(catalog, queries, 16, max_dist)
             h.check_bytes_arrays_best_many_within_dist(catalog, queries, 16, max_dist)
             h.check_bytes_arrays_all_many_within_dist(catalog, queries, 16, max_dist)
         for i in range(2000):
-            query = index_records[(i * 97 % 200_000) * 8 :][:8]
+            offset = (i * 97 % 200_000) * 8
+            query = index_records[offset : offset + 8]
             radius = i % 10
             indexed.best_within(query, radius)
             indexed.first_within(query, radius)
             if i % 4 == 0:
                 indexed.all_within(query, radius)
         for i in range(50):
-            linear.best_within(queries[(i % 64) * 16 :][:16], 20)
+            offset = (i % 64) * 16
+            linear.best_within(queries[offset : offset + 16], 20)
         indexed.best_many_within(index_records[: 8 * 256], 2)
         for algo in ("classic", "native"):
             h.set_algo(algo)

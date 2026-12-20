@@ -245,8 +245,7 @@ def test_hamming_distance_string_errors(hex1, hex2, exception, msg):
     ),
 )
 def test_check_hexstrings_within_dist(hex1, hex2, max_dist, expected):
-    # Threshold checks should match full-distance semantics while allowing the
-    # Rust implementation to stop once it exceeds max_dist.
+    # Threshold checks must match full-distance semantics.
     algorithm_list = ["extra", "native", "classic"]
     if machine().lower().startswith("x86"):
         algorithm_list.append("sse41")
@@ -300,6 +299,9 @@ def test_check_bytes_within_dist(bytes1, bytes2, max_dist, expected):
         ("000abcdef", "011abcdef", -1, ValueError, "`max_dist` must be >0"),
         ("000abcdef", "011abcdzz", 3, ValueError, "hex string contains invalid char"),
         ("000abcdef", "011abcdgf", 3, ValueError, "hex string contains invalid char"),
+        ("g", "g", 0, ValueError, "hex string contains invalid char"),
+        ("g", "0", 4, ValueError, "hex string contains invalid char"),
+        ("ffffg", "00000", 0, ValueError, "hex string contains invalid char"),
         ("1f0abcdef", 3, 3, TypeError, "not an instance of 'str'"),
         ("011abcdef", "00", 3, ValueError, "strings are NOT the same length"),
     ),
@@ -940,14 +942,27 @@ def test_check_hexstrings_within_dist_simd_long():
     assert check_hexstrings_within_dist(a, b, 39999) is False
 
 
-def test_check_hexstrings_within_dist_simd_invalid_char():
+@pytest.mark.parametrize("limit", [0, 255, 256, 2**62])
+def test_check_hexstrings_within_dist_simd_invalid_char(limit):
     """Invalid hex char in SIMD-length string raises ValueError."""
     a = "f" * 63 + "g"
     b = "0" * 64
-    # max_dist must be high enough that SIMD processes all chunks
-    # (including the one with invalid 'g') but < 4*len to avoid shortcut
     with pytest.raises(ValueError, match="hex string contains invalid char"):
-        check_hexstrings_within_dist(a, b, 255)
+        check_hexstrings_within_dist(a, b, limit)
+
+
+def test_i64_limits_and_large_mutable_inputs():
+    a = bytearray(65536)
+    b = memoryview(bytearray(b"\xff" * len(a))).toreadonly()
+    limit = 2**63 - 1
+    assert check_hexstrings_within_dist("f", "0", limit)
+    assert hamming_distance_bytes(a, b) == 8 * len(a)
+    assert check_bytes_within_dist(a, b, limit)
+    assert check_bytes_arrays_first_within_dist(a, b, limit) == 0
+    assert check_bytes_arrays_best_within_dist(a, b, limit) == (8 * len(a), 0)
+    assert check_bytes_arrays_all_within_dist(a, b, limit) == [(8 * len(a), 0)]
+    with pytest.raises(OverflowError):
+        check_bytes_within_dist(a, b, limit + 1)
 
 
 ############################
@@ -1156,6 +1171,20 @@ def test_raw_fastcall_keyword_argument_parity(func, args, kwargs, expected):
             "missing 2 required positional arguments: 'b' and 'max_dist'",
         ),
         (
+            check_bytes_within_dist,
+            (),
+            {"b": b"ab"},
+            TypeError,
+            "missing 2 required positional arguments: 'a' and 'max_dist'",
+        ),
+        (
+            hamming_distance_bytes,
+            (),
+            {"b": b"ab"},
+            TypeError,
+            "missing 1 required positional argument: 'a'",
+        ),
+        (
             check_bytes_arrays_first_within_dist,
             ("ab",),
             {"b": "cd"},
@@ -1186,15 +1215,15 @@ def test_raw_fastcall_type_buffer_and_unicode_parity():
 
 
 # ---------------------------------------------------------------------------
-# check_hexstrings_within_dist: SIMD early-exit correctness + perf
+# check_hexstrings_within_dist: SIMD correctness + perf
 #
 # Randomized cases cross-check the threshold API against the exact distance API,
-# while the timing test guards the tight-threshold early-exit path.
+# while the timing test guards tight-threshold performance.
 # ---------------------------------------------------------------------------
 
 
 def test_check_hexstrings_within_dist_long_random_correctness():
-    """1024-char random strings: correctness of the SIMD early-exit path."""
+    """1024-char random strings: correctness at different thresholds."""
     import secrets
 
     for _ in range(20):

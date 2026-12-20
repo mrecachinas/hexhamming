@@ -372,11 +372,15 @@ unsafe fn best<S: BlockScanner>(
 
 /// SAFETY: as for [`first`].
 #[inline(always)]
-unsafe fn all<S: BlockScanner>(records: &[u8], query: &[u8], max_dist: i64) -> Vec<(u64, usize)> {
+unsafe fn all<S: BlockScanner>(
+    records: &[u8],
+    query: &[u8],
+    max_dist: i64,
+    mut emit: impl FnMut(u64, usize),
+) {
     debug_assert_eq!(query.len(), S::WIDTH);
     let count = records.len() / S::WIDTH;
     let limit = limit_for::<S>(max_dist);
-    let mut matches: Vec<(u64, usize)> = Vec::new();
     let q = S::load_query(query.as_ptr());
     let base = records.as_ptr();
     let mut totals = [0u32; 16];
@@ -386,39 +390,44 @@ unsafe fn all<S: BlockScanner>(records: &[u8], query: &[u8], max_dist: i64) -> V
         let mut mask = S::mask(block, limit);
         if mask != 0 {
             S::store(block, &mut totals);
-            // One capacity check per block rather than per match, and no lane
-            // walk when the whole block matches.
-            matches.reserve(S::RECORDS);
-            let len = matches.len();
-            let out = matches.as_mut_ptr().add(len);
-            let mut written = 0;
             if mask == S::FULL {
                 for (lane, &distance) in totals[..S::RECORDS].iter().enumerate() {
-                    out.add(lane).write((distance as u64, index + lane));
+                    emit(distance as u64, index + lane);
                 }
-                written = S::RECORDS;
             } else {
                 while mask != 0 {
                     let lane = (mask.trailing_zeros() >> S::LANE_SHIFT) as usize;
                     mask &= mask - 1;
-                    out.add(written).write((totals[lane] as u64, index + lane));
-                    written += 1;
+                    emit(totals[lane] as u64, index + lane);
                 }
             }
-            // SAFETY: `written <= RECORDS` slots past `len` were reserved above
-            // and initialized just now.
-            matches.set_len(len + written);
         }
         index += S::RECORDS;
     }
     while index < count {
         let distance = S::distance(base.add(index * S::WIDTH), q);
         if distance <= limit {
-            matches.push((distance, index));
+            emit(distance, index);
         }
         index += 1;
     }
-    matches
+}
+
+pub(crate) fn visit_matches(
+    records: &[u8],
+    query: &[u8],
+    max_dist: i64,
+    emit: impl FnMut(u64, usize),
+) {
+    unsafe {
+        match query.len() {
+            8 => all::<W8>(records, query, max_dist, emit),
+            16 => all::<W16>(records, query, max_dist, emit),
+            32 => all::<W32>(records, query, max_dist, emit),
+            64 => all::<W64>(records, query, max_dist, emit),
+            _ => unreachable!(),
+        }
+    }
 }
 
 macro_rules! scanners {
@@ -435,7 +444,9 @@ macro_rules! scanners {
 
         pub(crate) fn $all(records: &[u8], query: &[u8], max_dist: i64) -> Vec<(u64, usize)> {
             assert_eq!(query.len(), <$scanner>::WIDTH);
-            unsafe { all::<$scanner>(records, query, max_dist) }
+            let mut out = Vec::new();
+            unsafe { all::<$scanner>(records, query, max_dist, |d, i| out.push((d, i))) };
+            out
         }
     };
 }

@@ -33,8 +33,9 @@ mod par;
 #[cfg(feature = "python")]
 mod python;
 // Raw METH_FASTCALL bindings rely on CPython's tuple macros and object
-// layouts; other interpreters keep the PyO3 bindings.
-#[cfg(all(feature = "python", not(any(PyPy, GraalPy, RustPython))))]
+// layouts and the GIL. Free-threaded builds use the PyO3 snapshot path.
+#[cfg(feature = "python")]
+#[cfg(not(any(PyPy, GraalPy, RustPython, Py_GIL_DISABLED)))]
 mod raw_python;
 #[cfg(test)]
 mod tests;
@@ -111,6 +112,14 @@ fn hamming_distance_bytes_native_16(a: &[u8], b: &[u8], max_dist: i64) -> u64 {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
+fn has_avx512_bitalg() -> bool {
+    is_x86_feature_detected!("avx512bw")
+        && is_x86_feature_detected!("avx512bitalg")
+        && is_x86_feature_detected!("popcnt")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
 fn hamming_distance_bytes_avx512(a: &[u8], b: &[u8], max_dist: i64) -> u64 {
     unsafe { x86_simd::hamming_distance_bytes_avx512(a, b, max_dist) }
 }
@@ -142,7 +151,7 @@ fn select_bytes_kernel_for_algo(algo: u8) -> BytesKernel {
 
         #[cfg(target_arch = "x86_64")]
         ALGO_AVX512 => {
-            if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512bitalg") {
+            if has_avx512_bitalg() {
                 hamming_distance_bytes_avx512
             } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
                 hamming_distance_bytes_avx2
@@ -201,7 +210,7 @@ pub(crate) fn hamming_distance_bytes_dispatch(a: &[u8], b: &[u8], max_dist: i64)
         ALGO_AVX512 => {
             // A requested SIMD path is only used when the running CPU supports
             // it. Fallbacks preserve behavior on wheels built for many CPUs.
-            if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512bitalg") {
+            if has_avx512_bitalg() {
                 unsafe { x86_simd::hamming_distance_bytes_avx512(a, b, max_dist) }
             } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
                 unsafe { x86_simd::hamming_distance_bytes_avx2(a, b, max_dist) }
@@ -252,11 +261,7 @@ pub(crate) fn hamming_distance_string_dispatch(a: &[u8], b: &[u8]) -> Result<u64
         let algo = CURRENT_ALGO.load(Ordering::Relaxed);
         // Try widest vectors first. `ALGO_NATIVE` acts as auto-dispatch for
         // hex strings because vectorized parsing is usually the main win.
-        if (algo == ALGO_AVX512 || algo == ALGO_NATIVE)
-            && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512bitalg")
-            && is_x86_feature_detected!("popcnt")
-        {
+        if (algo == ALGO_AVX512 || algo == ALGO_NATIVE) && has_avx512_bitalg() {
             if is_x86_feature_detected!("avx512vbmi") {
                 return unsafe { x86_simd::hamming_distance_string_avx512_vbmi(a, b) };
             }
@@ -289,69 +294,32 @@ pub(crate) fn hamming_distance_string_dispatch(a: &[u8], b: &[u8]) -> Result<u64
     classic::hamming_distance_string_classic(a, b)
 }
 
-/// Dispatch to a hex-string implementation with early-exit at `max_dist`.
+/// Validate the entire input even if the prefix already exceeds `max_dist`.
 ///
 /// Returns `Ok(u64::MAX)` when the distance exceeds the cutoff. That sentinel
 /// is internal: public "within distance" APIs translate it into `false`.
 #[inline(always)]
+#[cfg(any(feature = "python", test))]
 pub(crate) fn hamming_distance_string_dispatch_with_max(
     a: &[u8],
     b: &[u8],
     max_dist: u64,
 ) -> Result<u64, &'static str> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let algo = CURRENT_ALGO.load(Ordering::Relaxed);
-        // SIMD variants still validate hex input. Their cutoff checks are
-        // batched, so they may process past the exact crossing point but never
-        // return a false "within distance" result.
-        if (algo == ALGO_AVX512 || algo == ALGO_NATIVE)
-            && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512bitalg")
-            && is_x86_feature_detected!("popcnt")
-        {
-            return unsafe { x86_simd::hamming_distance_string_avx512_with_max(a, b, max_dist) };
-        }
-        if (algo == ALGO_AVX512 || algo == ALGO_AVX2 || algo == ALGO_NATIVE)
-            && is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("popcnt")
-        {
-            return unsafe { x86_simd::hamming_distance_string_avx2_with_max(a, b, max_dist) };
-        }
-        if (algo == ALGO_AVX512 || algo == ALGO_AVX2 || algo == ALGO_SSE41 || algo == ALGO_NATIVE)
-            && is_x86_feature_detected!("sse4.1")
-            && is_x86_feature_detected!("popcnt")
-        {
-            return unsafe { x86_simd::hamming_distance_string_sse_with_max(a, b, max_dist) };
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        let algo = CURRENT_ALGO.load(Ordering::Relaxed);
-        if algo == ALGO_NEON || algo == ALGO_NATIVE {
-            return unsafe { neon_simd::hamming_distance_string_neon_lut_with_max(a, b, max_dist) };
-        }
-    }
-
-    // Classic scalar fallback with early-exit. Odd-length hex strings are valid
-    // here: each ASCII hex char is one 4-bit nibble, not a required byte pair.
-    let length = a.len();
-    let mut difference: u64 = 0;
-    for i in 0..length {
-        unsafe {
-            let val1 = hex::hex_char_to_nibble(*a.get_unchecked(i));
-            let val2 = hex::hex_char_to_nibble(*b.get_unchecked(i));
-            // `hex_char_to_nibble` returns 0xFF for invalid input; checking the
-            // high nibble catches that sentinel for either side.
-            if (val1 | val2) & 0xF0 != 0 {
-                return Err("hex string contains invalid char");
-            }
-            difference += *LOOKUP.get_unchecked((val1 ^ val2) as usize) as u64;
-        }
-        if difference > max_dist {
+    let distance = if a.len() >= 128 && max_dist < 128 {
+        // A tight limit usually fails within the first 64 digits. The rest
+        // still needs validation, but not XOR, popcount or reduction.
+        let prefix = hamming_distance_string_dispatch(&a[..64], &b[..64])?;
+        if prefix > max_dist {
+            hex::validate_pair(&a[64..], &b[64..])?;
             return Ok(u64::MAX);
         }
-    }
-    Ok(difference)
+        prefix + hamming_distance_string_dispatch(&a[64..], &b[64..])?
+    } else {
+        hamming_distance_string_dispatch(a, b)?
+    };
+    Ok(if distance > max_dist {
+        u64::MAX
+    } else {
+        distance
+    })
 }

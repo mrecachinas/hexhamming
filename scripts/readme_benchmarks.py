@@ -149,7 +149,7 @@ def section_api():
             lambda: h.hamming_distance_bytes(mv64, mv64),
         ),
         (
-            "check_hexstrings_within_dist [1000 chars, early exit]",
+            "check_hexstrings_within_dist [1000 chars, tight]",
             lambda: h.check_hexstrings_within_dist(f1k, z1k, 20),
         ),
         (

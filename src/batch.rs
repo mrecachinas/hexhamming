@@ -15,6 +15,19 @@ use crate::api::{select_array_scanner_for_width, ArrayScanner, Scan};
 use crate::par;
 use crate::{select_bytes_kernel_for_width, BytesKernel};
 
+pub(crate) fn pair_count(a: &[u8], b: &[u8], element_size: usize) -> Result<usize, &'static str> {
+    if element_size == 0 {
+        return Err("`element_size` must be >0");
+    }
+    if a.len() != b.len() {
+        return Err("bytes are NOT the same length");
+    }
+    if a.len() % element_size != 0 {
+        return Err("length must be a multiple of `element_size`");
+    }
+    Ok(a.len() / element_size)
+}
+
 /// Compute Hamming distances between corresponding fixed-width records in two
 /// contiguous buffers. Returns one `u64` per record in original order.
 ///
@@ -27,16 +40,7 @@ pub fn bytes_pairwise_distances(
     b: &[u8],
     element_size: usize,
 ) -> Result<Vec<u64>, &'static str> {
-    if element_size == 0 {
-        return Err("`element_size` must be >0");
-    }
-    if a.len() != b.len() {
-        return Err("bytes are NOT the same length");
-    }
-    if a.len() % element_size != 0 {
-        return Err("length must be a multiple of `element_size`");
-    }
-    let count = a.len() / element_size;
+    let count = pair_count(a, b, element_size)?;
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -76,16 +80,7 @@ pub fn bytes_pairwise_distances_into(
     element_size: usize,
     out: &mut [u8],
 ) -> Result<usize, &'static str> {
-    if element_size == 0 {
-        return Err("`element_size` must be >0");
-    }
-    if a.len() != b.len() {
-        return Err("bytes are NOT the same length");
-    }
-    if a.len() % element_size != 0 {
-        return Err("length must be a multiple of `element_size`");
-    }
-    let count = a.len() / element_size;
+    let count = pair_count(a, b, element_size)?;
     let expected = count.checked_mul(8).ok_or("output capacity overflows")?;
     if out.len() != expected {
         return Err("`out` must be exactly count*8 bytes");
@@ -129,8 +124,10 @@ fn neon_pairwise_enabled(element_size: usize) -> bool {
 #[inline]
 fn x86_pairwise_avx2_enabled() -> bool {
     let algo = crate::CURRENT_ALGO.load(std::sync::atomic::Ordering::Relaxed);
-    (algo == crate::ALGO_NATIVE || algo == crate::ALGO_AVX2)
-        && is_x86_feature_detected!("avx2")
+    matches!(
+        algo,
+        crate::ALGO_NATIVE | crate::ALGO_AVX2 | crate::ALGO_AVX512
+    ) && is_x86_feature_detected!("avx2")
         && is_x86_feature_detected!("popcnt")
 }
 
@@ -148,8 +145,7 @@ fn write_pairwise_avx2(a: &[u8], b: &[u8], element_size: usize, out: &mut [u8]) 
     }
 }
 
-/// Validate common catalog + queries inputs and return `(query_count,
-/// element_size, kernel, scanner)` for the multi-query APIs.
+/// Validate the buffers and resolve both kernels once per batch.
 #[inline]
 fn resolve_multi_scan<'a>(
     catalog: &'a [u8],
@@ -214,16 +210,13 @@ where
     S: Fn(&Scan<'_>, &[u8]) -> R + Sync,
     P: Fn(&Scan<'_>, &[u8]) -> R,
 {
-    let (_, _, scanner) = resolve_multi_scan(catalog, queries, query_width)?;
-    let threshold = crate::api::parallel_threshold(scanner.is_some());
-    let prefix = stopped.map(|stopped| (threshold / EARLY_EXIT_PREFIX_SHARE, stopped));
     map_queries_with(
         catalog,
         queries,
         query_width,
         max_dist,
-        threshold,
-        prefix,
+        None,
+        stopped,
         serial,
         parallel,
     )
@@ -249,8 +242,8 @@ fn map_queries_with<R, S, P>(
     queries: &[u8],
     query_width: usize,
     max_dist: i64,
-    threshold: usize,
-    prefix: Option<(usize, StoppedEarly<R>)>,
+    tuning: Option<(usize, usize)>,
+    stopped: Option<StoppedEarly<R>>,
     serial: S,
     parallel: P,
 ) -> Result<Vec<R>, &'static str>
@@ -260,6 +253,11 @@ where
     P: Fn(&Scan<'_>, &[u8]) -> R,
 {
     let (query_count, kernel, scanner) = resolve_multi_scan(catalog, queries, query_width)?;
+    let (threshold, budget) = tuning.unwrap_or_else(|| {
+        let threshold = crate::api::parallel_threshold(scanner.is_some());
+        (threshold, threshold / EARLY_EXIT_PREFIX_SHARE)
+    });
+    let prefix = stopped.map(|stop| (budget, stop));
     let scan = |q: usize| {
         Scan::with_kernels(
             &queries[q * query_width..(q + 1) * query_width],
@@ -410,6 +408,120 @@ pub fn bytes_array_all_many_within_dist(
     )
 }
 
+pub(crate) fn compact_count(records: &[u8], query: &[u8]) -> Result<usize, &'static str> {
+    let width = query.len();
+    if width == 0 {
+        return Err("`elem_to_compare` size must be >0");
+    }
+    if records.len() % width != 0 {
+        return Err("`array_of_elems` size must be multiplier of `elem_to_compare`");
+    }
+    if width > u16::MAX as usize / 8 {
+        return Err("element width too large for u16 packed distances");
+    }
+    let count = records.len() / width;
+    if count > u32::MAX as usize {
+        return Err("catalog record count exceeds u32::MAX");
+    }
+    Ok(count)
+}
+
+fn visit_matches(
+    records: &[u8],
+    query: &[u8],
+    max_dist: i64,
+    backend: Option<u8>,
+    mut emit: impl FnMut(u64, usize),
+) {
+    #[cfg(target_arch = "aarch64")]
+    if backend == Some(crate::ALGO_NEON) {
+        return crate::neon_block::visit_matches(records, query, max_dist, emit);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(backend) = backend {
+        macro_rules! scan {
+            ($width:literal) => {
+                // SAFETY: block_backend checked the CPU features, and the
+                // match below selects the actual query width.
+                unsafe {
+                    if backend == crate::ALGO_AVX512 {
+                        crate::x86_simd::scan_all_avx512::<$width>(records, query, max_dist, emit)
+                    } else {
+                        crate::x86_simd::array_all_avx2::<$width>(records, query, max_dist, emit)
+                    }
+                }
+            };
+        }
+        return match query.len() {
+            8 => scan!(8),
+            16 => scan!(16),
+            32 => scan!(32),
+            64 => scan!(64),
+            _ => unreachable!(),
+        };
+    }
+    let kernel = select_bytes_kernel_for_width(query.len());
+    for (i, record) in records.chunks_exact(query.len()).enumerate() {
+        let d = kernel(record, query, max_dist);
+        if d != u64::MAX {
+            emit(d, i);
+        }
+    }
+}
+
+/// After compact_count has validated both dimensions, emit in catalog order.
+/// Dense output is bandwidth-bound: write it directly without chunk vectors.
+/// Sparse scans still benefit from splitting a large catalog across cores.
+pub(crate) fn compact_matches(
+    records: &[u8],
+    query: &[u8],
+    max_dist: i64,
+    mut emit: impl FnMut(u16, u32),
+) {
+    let width = query.len();
+    let backend = crate::api::block_backend(width);
+    let threshold = crate::api::parallel_threshold(backend.is_some());
+    if records.len() >= threshold && max_dist >= 0 && max_dist < (width * 8) as i64 {
+        let count = records.len() / width;
+        let prefix = (4096 / width).max(1).min(count);
+        let (head, rest) = records.split_at(prefix * width);
+        let mut hits = 0;
+        visit_matches(head, query, max_dist, backend, |d, i| {
+            hits += 1;
+            emit(d as u16, i as u32);
+        });
+        if hits * 16 <= prefix {
+            if let Some(plan) = par::split(count - prefix, width, threshold) {
+                let chunks = par::map_chunks(plan.chunks, |chunk| {
+                    let (start, end) = plan.range(chunk, count - prefix);
+                    let mut matches = Vec::new();
+                    visit_matches(
+                        &rest[start * width..end * width],
+                        query,
+                        max_dist,
+                        backend,
+                        |d, i| {
+                            matches.push((d as u16, (prefix + start + i) as u32));
+                        },
+                    );
+                    matches
+                });
+                for (d, i) in chunks.into_iter().flatten() {
+                    emit(d, i);
+                }
+                return;
+            }
+        }
+        visit_matches(rest, query, max_dist, backend, |d, i| {
+            emit(d as u16, (prefix + i) as u32)
+        });
+    } else {
+        visit_matches(records, query, max_dist, backend, |d, i| {
+            emit(d as u16, i as u32)
+        });
+    }
+}
+
 /// Dense-transport variant of [`bytes_array_all_within_dist`]: returns matched
 /// distances as `Vec<u16>` and matched indices as `Vec<u32>` in ascending
 /// index order.
@@ -424,28 +536,18 @@ pub fn bytes_array_all_within_dist_packed(
     small_array: &[u8],
     max_dist: i64,
 ) -> Result<(Vec<u16>, Vec<u32>), &'static str> {
-    let width = small_array.len();
-    if width == 0 {
-        return Err("`elem_to_compare` size must be >0");
-    }
-    if big_array.len() % width != 0 {
-        return Err("`array_of_elems` size must be multiplier of `elem_to_compare`");
-    }
-    let max_bits = (width as u64).saturating_mul(8);
-    if max_bits > u16::MAX as u64 {
-        return Err("element width too large for u16 packed distances");
-    }
-    let num_records = big_array.len() / width;
-    if num_records > u32::MAX as usize {
-        return Err("catalog record count exceeds u32::MAX");
-    }
-    let matches = crate::bytes_array_all_within_dist(big_array, small_array, max_dist)?;
-    let mut distances = Vec::with_capacity(matches.len());
-    let mut indices = Vec::with_capacity(matches.len());
-    for (d, i) in matches {
-        distances.push(d as u16);
-        indices.push(i as u32);
-    }
+    let count = compact_count(big_array, small_array)?;
+    let capacity = if max_dist < 0 || max_dist >= (small_array.len() * 8) as i64 {
+        count
+    } else {
+        0
+    };
+    let mut distances = Vec::with_capacity(capacity);
+    let mut indices = Vec::with_capacity(capacity);
+    compact_matches(big_array, small_array, max_dist, |d, i| {
+        distances.push(d);
+        indices.push(i);
+    });
     Ok((distances, indices))
 }
 
@@ -466,30 +568,17 @@ pub fn bytes_array_all_within_dist_into(
     out_distances_u16: &mut [u16],
     out_indices_u32: &mut [u32],
 ) -> Result<usize, &'static str> {
-    let width = small_array.len();
-    if width == 0 {
-        return Err("`elem_to_compare` size must be >0");
-    }
-    if big_array.len() % width != 0 {
-        return Err("`array_of_elems` size must be multiplier of `elem_to_compare`");
-    }
-    let max_bits = (width as u64).saturating_mul(8);
-    if max_bits > u16::MAX as u64 {
-        return Err("element width too large for u16 packed distances");
-    }
-    let num_records = big_array.len() / width;
-    if num_records > u32::MAX as usize {
-        return Err("catalog record count exceeds u32::MAX");
-    }
+    let num_records = compact_count(big_array, small_array)?;
     if out_distances_u16.len() < num_records || out_indices_u32.len() < num_records {
         return Err("output buffers must have capacity for at least num_records entries");
     }
-    let matches = crate::bytes_array_all_within_dist(big_array, small_array, max_dist)?;
-    for (i, (d, idx)) in matches.iter().enumerate() {
-        out_distances_u16[i] = *d as u16;
-        out_indices_u32[i] = *idx as u32;
-    }
-    Ok(matches.len())
+    let mut written = 0;
+    compact_matches(big_array, small_array, max_dist, |d, i| {
+        out_distances_u16[written] = d;
+        out_indices_u32[written] = i;
+        written += 1;
+    });
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -552,8 +641,8 @@ mod tests {
                         &queries,
                         width,
                         max_dist,
-                        threshold,
-                        budget.map(|b| (b, first_stopped as StoppedEarly<_>)),
+                        Some((threshold, budget.unwrap_or(0))),
+                        budget.map(|_| first_stopped as StoppedEarly<_>),
                         |s, c| s.first(c),
                         |s, c| s.first_parallel(c),
                     )
@@ -563,8 +652,8 @@ mod tests {
                         &queries,
                         width,
                         max_dist,
-                        threshold,
-                        budget.map(|b| (b, best_stopped as StoppedEarly<_>)),
+                        Some((threshold, budget.unwrap_or(0))),
+                        budget.map(|_| best_stopped as StoppedEarly<_>),
                         |s, c| s.best(c),
                         |s, c| s.best_parallel(c),
                     )
@@ -574,8 +663,8 @@ mod tests {
                         &queries,
                         width,
                         max_dist,
-                        threshold,
-                        budget.map(|b| (b, (|_| None) as StoppedEarly<_>)),
+                        Some((threshold, budget.unwrap_or(0))),
+                        budget.map(|_| (|_| None) as StoppedEarly<_>),
                         |s, c| s.all(c),
                         |s, c| s.all_parallel(c),
                     )

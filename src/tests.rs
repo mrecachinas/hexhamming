@@ -437,6 +437,24 @@ fn test_string_dispatch_with_max_invalid_chars() {
 }
 
 #[test]
+fn threshold_validates_every_suffix_lane_after_crossing() {
+    let a = [b'f'; 161];
+    let mut b = [b'0'; 161];
+    for position in 64..b.len() {
+        for byte in 0..=u8::MAX {
+            b[position] = byte;
+            let got = crate::hamming_distance_string_dispatch_with_max(&a, &b, 1);
+            assert_eq!(
+                got.is_ok(),
+                byte.is_ascii_hexdigit(),
+                "pos={position}, byte={byte}"
+            );
+        }
+        b[position] = b'0';
+    }
+}
+
+#[test]
 fn test_string_dispatch_with_max_mixed_pattern() {
     // Mixed content with known distances
     let lengths: &[usize] = &[64, 128, 256, 1024];
