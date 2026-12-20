@@ -339,6 +339,34 @@ unsafe fn hamming_distance_bytes_popcnt(a: &[u8], b: &[u8], max_dist: i64) -> u6
     }
 }
 
+#[cfg(any(feature = "python", test))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn validate_pair_avx2(a: &[u8], b: &[u8]) -> Result<(), &'static str> {
+    // Low nibbles 0..9 admit digits (bit 0); 1..6 also admit letters
+    // (bit 1). A high-bit input makes PSHUFB return zero.
+    let lo = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        1, 3, 3, 3, 3, 3, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+    ));
+    let hi = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 0, 0, 1, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ));
+    let mut bad = _mm256_setzero_si256();
+    let mut i = 0;
+    while i + 32 <= a.len() {
+        for input in [a, b] {
+            let v = _mm256_loadu_si256(input.as_ptr().add(i).cast());
+            let high = _mm256_and_si256(_mm256_srli_epi16(v, 4), _mm256_set1_epi8(15));
+            let valid = _mm256_and_si256(_mm256_shuffle_epi8(lo, v), _mm256_shuffle_epi8(hi, high));
+            bad = _mm256_or_si256(bad, _mm256_cmpeq_epi8(valid, _mm256_setzero_si256()));
+        }
+        i += 32;
+    }
+    if _mm256_movemask_epi8(bad) != 0 {
+        return Err("hex string contains invalid char");
+    }
+    crate::hex::validate_scalar(&a[i..], &b[i..])
+}
+
 /// Branchless vectorized hex ASCII → nibble conversion for AVX2.
 /// Same subtract-and-correct strategy as SSE/NEON, but on 32 lanes.
 #[inline]
@@ -1023,7 +1051,10 @@ pub unsafe fn hamming_distance_string_sse(a: &[u8], b: &[u8]) -> Result<u64, &'s
 
         // §8: consolidated validation
         let or_hex = _mm_or_si128(a_hex, b_hex);
-        let bad = _mm_cmpgt_epi8(or_hex, fifteen);
+        let bad = _mm_or_si128(
+            _mm_cmpgt_epi8(or_hex, fifteen),
+            _mm_cmplt_epi8(or_hex, zero),
+        );
         if _mm_testz_si128(bad, bad) == 0 {
             return Err("hex string contains invalid char");
         }
@@ -1051,372 +1082,6 @@ pub unsafe fn hamming_distance_string_sse(a: &[u8], b: &[u8]) -> Result<u64, &'s
     }
 
     Ok(difference)
-}
-
-/// SSE4.1 hex string distance with early-exit at max_dist.
-/// Returns Ok(u64::MAX) when distance exceeds max_dist.
-#[target_feature(enable = "sse4.1", enable = "popcnt")]
-pub unsafe fn hamming_distance_string_sse_with_max(
-    a: &[u8],
-    b: &[u8],
-    max_dist: u64,
-) -> Result<u64, &'static str> {
-    let length = a.len();
-
-    if length < 32 {
-        return hamming_distance_string_classic_with_max(a, b, max_dist);
-    }
-
-    let zero = _mm_setzero_si128();
-    let fifteen = _mm_set1_epi8(15);
-    let case_mask = _mm_set1_epi8(!0x20i8);
-    let ascii_0 = _mm_set1_epi8(b'0' as i8);
-    let seven = _mm_set1_epi8(7);
-    let nine = _mm_set1_epi8(9);
-    let ten = _mm_set1_epi8(10);
-
-    let mut i = 0;
-    let mut difference: u64 = 0;
-
-    // Process 32 hex chars at a time with threshold check
-    while i + 32 <= length {
-        let a_lo = hex_parse_sse(
-            _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-        let b_lo = hex_parse_sse(
-            _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-        let a_hi = hex_parse_sse(
-            _mm_loadu_si128(a.as_ptr().add(i + 16) as *const __m128i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-        let b_hi = hex_parse_sse(
-            _mm_loadu_si128(b.as_ptr().add(i + 16) as *const __m128i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-
-        let or_lo = _mm_or_si128(a_lo, b_lo);
-        let or_hi = _mm_or_si128(a_hi, b_hi);
-        let invalid = _mm_or_si128(
-            _mm_cmpgt_epi8(or_lo, fifteen),
-            _mm_cmpgt_epi8(or_hi, fifteen),
-        );
-        let negative = _mm_or_si128(_mm_cmplt_epi8(or_lo, zero), _mm_cmplt_epi8(or_hi, zero));
-        let bad = _mm_or_si128(invalid, negative);
-        if _mm_testz_si128(bad, bad) == 0 {
-            return Err("hex string contains invalid char");
-        }
-
-        let xor_lo = _mm_xor_si128(a_lo, b_lo);
-        let xor_hi = _mm_xor_si128(a_hi, b_hi);
-
-        let shuf_even = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
-        let shuf_odd = _mm_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, -1, -1, -1, -1, -1, -1, -1, -1);
-
-        let even_lo = _mm_shuffle_epi8(xor_lo, shuf_even);
-        let odd_lo = _mm_shuffle_epi8(xor_lo, shuf_odd);
-        let even_hi = _mm_shuffle_epi8(xor_hi, shuf_even);
-        let odd_hi = _mm_shuffle_epi8(xor_hi, shuf_odd);
-
-        let even = _mm_unpacklo_epi64(even_lo, even_hi);
-        let odd = _mm_unpacklo_epi64(odd_lo, odd_hi);
-
-        let hi_nib_mask = _mm_set1_epi8(0xF0u8 as i8);
-        let packed = _mm_or_si128(_mm_and_si128(_mm_slli_epi16(even, 4), hi_nib_mask), odd);
-
-        let lo64 = _mm_cvtsi128_si64(packed) as u64;
-        let hi64 = _mm_extract_epi64(packed, 1) as u64;
-        difference += lo64.count_ones() as u64 + hi64.count_ones() as u64;
-
-        if difference > max_dist {
-            return Ok(u64::MAX);
-        }
-
-        i += 32;
-    }
-
-    // 16-byte tail with shuffle popcount
-    let popcnt_mask = _mm_set1_epi8(0x0F);
-    let popcnt_table = _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
-    while i + 16 <= length {
-        let a_hex = hex_parse_sse(
-            _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-        let b_hex = hex_parse_sse(
-            _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-
-        let or_hex = _mm_or_si128(a_hex, b_hex);
-        let bad = _mm_cmpgt_epi8(or_hex, fifteen);
-        if _mm_testz_si128(bad, bad) == 0 {
-            return Err("hex string contains invalid char");
-        }
-
-        let xor = _mm_xor_si128(a_hex, b_hex);
-        let cnt = _mm_shuffle_epi8(popcnt_table, _mm_and_si128(xor, popcnt_mask));
-        let sad = _mm_sad_epu8(cnt, zero);
-        difference += (_mm_extract_epi64(sad, 0) + _mm_extract_epi64(sad, 1)) as u64;
-
-        i += 16;
-    }
-
-    // Scalar tail
-    while i < length {
-        let val1 = hex_char_to_nibble(*a.get_unchecked(i));
-        let val2 = hex_char_to_nibble(*b.get_unchecked(i));
-        if (val1 | val2) & 0xF0 != 0 {
-            return Err("hex string contains invalid char");
-        }
-        difference += *LOOKUP.get_unchecked((val1 ^ val2) as usize) as u64;
-        i += 1;
-    }
-
-    if difference > max_dist {
-        Ok(u64::MAX)
-    } else {
-        Ok(difference)
-    }
-}
-
-/// AVX2 hex string distance with early-exit at max_dist.
-/// Returns Ok(u64::MAX) when distance exceeds max_dist.
-#[target_feature(enable = "avx2", enable = "popcnt")]
-pub unsafe fn hamming_distance_string_avx2_with_max(
-    a: &[u8],
-    b: &[u8],
-    max_dist: u64,
-) -> Result<u64, &'static str> {
-    let length = a.len();
-
-    if length < 64 {
-        return hamming_distance_string_sse_with_max(a, b, max_dist);
-    }
-
-    let zero = _mm256_setzero_si256();
-    let fifteen = _mm256_set1_epi8(15);
-    let case_mask = _mm256_set1_epi8(!0x20i8);
-    let ascii_0 = _mm256_set1_epi8(b'0' as i8);
-    let seven = _mm256_set1_epi8(7);
-    let nine = _mm256_set1_epi8(9);
-    let ten = _mm256_set1_epi8(10);
-
-    let popcnt_lut = _mm256_setr_epi8(
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
-        3, 4,
-    );
-
-    let mut i = 0;
-    let mut difference: u64 = 0;
-
-    // Process 64 hex chars at a time with threshold check
-    while i + 64 <= length {
-        let a_lo = hex_parse_avx2(
-            _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-        let b_lo = hex_parse_avx2(
-            _mm256_loadu_si256(b.as_ptr().add(i) as *const __m256i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-        let a_hi = hex_parse_avx2(
-            _mm256_loadu_si256(a.as_ptr().add(i + 32) as *const __m256i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-        let b_hi = hex_parse_avx2(
-            _mm256_loadu_si256(b.as_ptr().add(i + 32) as *const __m256i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-
-        let or_lo = _mm256_or_si256(a_lo, b_lo);
-        let or_hi = _mm256_or_si256(a_hi, b_hi);
-        let invalid = _mm256_or_si256(
-            _mm256_cmpgt_epi8(or_lo, fifteen),
-            _mm256_cmpgt_epi8(or_hi, fifteen),
-        );
-        let negative = _mm256_or_si256(
-            _mm256_cmpgt_epi8(zero, or_lo),
-            _mm256_cmpgt_epi8(zero, or_hi),
-        );
-        let bad = _mm256_or_si256(invalid, negative);
-        if _mm256_testz_si256(bad, bad) == 0 {
-            return Err("hex string contains invalid char");
-        }
-
-        let xor_lo = _mm256_xor_si256(a_lo, b_lo);
-        let xor_hi = _mm256_xor_si256(a_hi, b_hi);
-        let cnt_lo = _mm256_shuffle_epi8(popcnt_lut, xor_lo);
-        let cnt_hi = _mm256_shuffle_epi8(popcnt_lut, xor_hi);
-        let acc = _mm256_add_epi8(cnt_lo, cnt_hi);
-        let sad = _mm256_sad_epu8(acc, zero);
-        let lo128 = _mm256_castsi256_si128(sad);
-        let hi128 = _mm256_extracti128_si256(sad, 1);
-        let sum128 = _mm_add_epi64(lo128, hi128);
-        let hi64 = _mm_unpackhi_epi64(sum128, sum128);
-        difference += _mm_cvtsi128_si64(_mm_add_epi64(sum128, hi64)) as u64;
-
-        if difference > max_dist {
-            return Ok(u64::MAX);
-        }
-
-        i += 64;
-    }
-
-    // Fall through to SSE with_max for remaining < 64 chars
-    if i < length {
-        let remaining_max = max_dist.saturating_sub(difference);
-        let remaining = hamming_distance_string_sse_with_max(&a[i..], &b[i..], remaining_max)?;
-        if remaining == u64::MAX {
-            return Ok(u64::MAX);
-        }
-        difference += remaining;
-    }
-
-    if difference > max_dist {
-        Ok(u64::MAX)
-    } else {
-        Ok(difference)
-    }
-}
-
-/// AVX-512 hex string distance with early-exit at max_dist.
-/// Returns Ok(u64::MAX) when distance exceeds max_dist.
-#[target_feature(enable = "avx512bw", enable = "avx512bitalg", enable = "popcnt")]
-pub unsafe fn hamming_distance_string_avx512_with_max(
-    a: &[u8],
-    b: &[u8],
-    max_dist: u64,
-) -> Result<u64, &'static str> {
-    let length = a.len();
-
-    if length < 16 {
-        return hamming_distance_string_classic_with_max(a, b, max_dist);
-    }
-
-    let fifteen = _mm512_set1_epi8(15);
-    let case_mask = _mm512_set1_epi8(!0x20i8);
-    let ascii_0 = _mm512_set1_epi8(b'0' as i8);
-    let seven = _mm512_set1_epi8(7);
-    let nine = _mm512_set1_epi8(9);
-    let ten = _mm512_set1_epi8(10);
-    let zero = _mm512_setzero_si512();
-
-    let mut i = 0;
-    let mut difference: u64 = 0;
-
-    // Process 64 hex chars at a time with threshold check
-    while i + 64 <= length {
-        let a_nib = hex_parse_avx512(
-            _mm512_loadu_si512(a.as_ptr().add(i) as *const __m512i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-        let b_nib = hex_parse_avx512(
-            _mm512_loadu_si512(b.as_ptr().add(i) as *const __m512i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-
-        let or_nib = _mm512_or_si512(a_nib, b_nib);
-        let invalid =
-            _mm512_cmpgt_epi8_mask(or_nib, fifteen) | _mm512_cmpgt_epi8_mask(zero, or_nib);
-        if invalid != 0 {
-            return Err("hex string contains invalid char");
-        }
-
-        let xor = _mm512_xor_si512(a_nib, b_nib);
-        let cnt = _mm512_popcnt_epi8(xor);
-        let sad = _mm512_sad_epu8(cnt, zero);
-        difference += _mm512_reduce_add_epi64(sad) as u64;
-
-        if difference > max_dist {
-            return Ok(u64::MAX);
-        }
-
-        i += 64;
-    }
-
-    // Masked tail
-    let remaining = length - i;
-    if remaining > 0 {
-        let mask = if remaining >= 64 {
-            !0u64
-        } else {
-            (1u64 << remaining) - 1
-        };
-        let a_tail = _mm512_maskz_loadu_epi8(mask, a.as_ptr().add(i) as *const i8);
-        let b_tail = _mm512_maskz_loadu_epi8(mask, b.as_ptr().add(i) as *const i8);
-
-        let a_nib = hex_parse_avx512(a_tail, case_mask, ascii_0, seven, nine, ten);
-        let b_nib = hex_parse_avx512(b_tail, case_mask, ascii_0, seven, nine, ten);
-
-        let or_nib = _mm512_or_si512(a_nib, b_nib);
-        let invalid =
-            (_mm512_cmpgt_epi8_mask(or_nib, fifteen) | _mm512_cmpgt_epi8_mask(zero, or_nib)) & mask;
-        if invalid != 0 {
-            return Err("hex string contains invalid char");
-        }
-
-        let xor = _mm512_xor_si512(a_nib, b_nib);
-        let cnt = _mm512_popcnt_epi8(xor);
-        let sad = _mm512_sad_epu8(cnt, zero);
-        difference += _mm512_reduce_add_epi64(sad) as u64;
-    }
-
-    if difference > max_dist {
-        Ok(u64::MAX)
-    } else {
-        Ok(difference)
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1538,16 +1203,16 @@ unsafe fn array_best_avx2<const WIDTH: usize>(
     best
 }
 
-#[inline(always)]
-unsafe fn array_all_avx2<const WIDTH: usize>(
+#[target_feature(enable = "avx2", enable = "popcnt")]
+pub(crate) unsafe fn array_all_avx2<const WIDTH: usize>(
     big_array: &[u8],
     small_array: &[u8],
     max_dist: i64,
-) -> Vec<(u64, usize)> {
+    mut emit: impl FnMut(u64, usize),
+) {
     let count = big_array.len() / WIDTH;
     let query = small_array.as_ptr();
     let records = big_array.as_ptr();
-    let mut out = Vec::new();
     let mut index = 0usize;
 
     while index + 8 <= count {
@@ -1555,7 +1220,7 @@ unsafe fn array_all_avx2<const WIDTH: usize>(
             let candidate_index = index + lane;
             let d = avx2_distance_for_width::<WIDTH>(records.add(candidate_index * WIDTH), query);
             if within_fixed_threshold(d, max_dist) {
-                out.push((d, candidate_index));
+                emit(d, candidate_index);
             }
         }
         index += 8;
@@ -1563,11 +1228,10 @@ unsafe fn array_all_avx2<const WIDTH: usize>(
     while index < count {
         let d = avx2_distance_for_width::<WIDTH>(records.add(index * WIDTH), query);
         if within_fixed_threshold(d, max_dist) {
-            out.push((d, index));
+            emit(d, index);
         }
         index += 1;
     }
-    out
 }
 
 macro_rules! avx2_scanner_fns {
@@ -1596,7 +1260,9 @@ macro_rules! avx2_scanner_fns {
             small_array: &[u8],
             max_dist: i64,
         ) -> Vec<(u64, usize)> {
-            array_all_avx2::<$width>(big_array, small_array, max_dist)
+            let mut out = Vec::new();
+            array_all_avx2::<$width>(big_array, small_array, max_dist, |d, i| out.push((d, i)));
+            out
         }
     };
 }
@@ -1916,19 +1582,19 @@ unsafe fn scan_best_avx512<const WIDTH: usize>(
     best
 }
 
-#[inline(always)]
-unsafe fn scan_all_avx512<const WIDTH: usize>(
+#[target_feature(enable = "avx512f", enable = "avx512vpopcntdq", enable = "popcnt")]
+pub(crate) unsafe fn scan_all_avx512<const WIDTH: usize>(
     big_array: &[u8],
     small_array: &[u8],
     max_dist: i64,
-) -> Vec<(u64, usize)> {
+    mut emit: impl FnMut(u64, usize),
+) {
     let count = big_array.len() / WIDTH;
     let records = big_array.as_ptr();
     let query = small_array.as_ptr();
     let limit = block_limit::<WIDTH>(max_dist);
     let query_v = broadcast_query::<WIDTH>(query);
     let limit_v = _mm512_set1_epi32(limit as i32);
-    let mut out = Vec::new();
     let mut index = 0;
     while index + 16 <= count {
         let distances = block16_distances::<WIDTH>(records.add(index * WIDTH), query_v);
@@ -1939,7 +1605,7 @@ unsafe fn scan_all_avx512<const WIDTH: usize>(
             while hits != 0 {
                 let lane = hits.trailing_zeros() as usize;
                 hits &= hits - 1;
-                out.push((lanes[lane] as u64, index + lane));
+                emit(lanes[lane] as u64, index + lane);
             }
         }
         index += 16;
@@ -1947,11 +1613,10 @@ unsafe fn scan_all_avx512<const WIDTH: usize>(
     while index < count {
         let distance = tail_distance::<WIDTH>(records.add(index * WIDTH), query);
         if distance <= limit {
-            out.push((distance as u64, index));
+            emit(distance as u64, index);
         }
         index += 1;
     }
-    out
 }
 
 // -----------------------------------------------------------------------------
@@ -1992,7 +1657,9 @@ macro_rules! avx512_block_scanners {
             small_array: &[u8],
             max_dist: i64,
         ) -> Vec<(u64, usize)> {
-            scan_all_avx512::<$width>(big_array, small_array, max_dist)
+            let mut out = Vec::new();
+            scan_all_avx512::<$width>(big_array, small_array, max_dist, |d, i| out.push((d, i)));
+            out
         }
     };
 }
@@ -2137,34 +1804,27 @@ pub(crate) fn array_all_avx512_64_dispatch(
     unsafe { array_all_avx512_64(big_array, small_array, max_dist) }
 }
 
-/// Scalar fallback for hex string distance with max_dist.
-#[inline]
-unsafe fn hamming_distance_string_classic_with_max(
-    a: &[u8],
-    b: &[u8],
-    max_dist: u64,
-) -> Result<u64, &'static str> {
-    let length = a.len();
-    let mut difference: u64 = 0;
-    let mut i = 0;
-    while i < length {
-        let val1 = hex_char_to_nibble(*a.get_unchecked(i));
-        let val2 = hex_char_to_nibble(*b.get_unchecked(i));
-        if (val1 | val2) & 0xF0 != 0 {
-            return Err("hex string contains invalid char");
-        }
-        difference += *LOOKUP.get_unchecked((val1 ^ val2) as usize) as u64;
-        if difference > max_dist {
-            return Ok(u64::MAX);
-        }
-        i += 1;
-    }
-    Ok(difference)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_hex_in_sse_tail() {
+        if !is_x86_feature_detected!("sse4.1") || !is_x86_feature_detected!("popcnt") {
+            return;
+        }
+        for len in [48, 63, 80, 112, 127] {
+            let mut a = vec![b'0'; len];
+            let b = a.clone();
+            for bad in [b'@', b'/', b' ', b'`', 0xff] {
+                a[len / 32 * 32 + 15] = bad;
+                assert!(unsafe { hamming_distance_string_sse(&a, &b) }.is_err());
+                if is_x86_feature_detected!("avx2") {
+                    assert!(unsafe { hamming_distance_string_avx2(&a, &b) }.is_err());
+                }
+            }
+        }
+    }
 
     #[target_feature(enable = "avx512bw", enable = "avx512bitalg", enable = "popcnt")]
     unsafe fn hamming_distance_bytes_avx512_reference(a: &[u8], b: &[u8], max_dist: i64) -> u64 {
@@ -2181,7 +1841,7 @@ mod tests {
 
     #[test]
     fn avx512_masked_byte_inputs_match_scalar_results() {
-        if !is_x86_feature_detected!("avx512bw") || !is_x86_feature_detected!("avx512bitalg") {
+        if !crate::has_avx512_bitalg() {
             return;
         }
 
@@ -2206,7 +1866,7 @@ mod tests {
 
     #[test]
     fn avx512_small_byte_shortcut_matches_reference() {
-        if !is_x86_feature_detected!("avx512bw") || !is_x86_feature_detected!("avx512bitalg") {
+        if !crate::has_avx512_bitalg() {
             return;
         }
         for length in 0usize..40 {
@@ -2578,10 +2238,7 @@ mod tests {
 
     #[test]
     fn avx512_vbmi_hex_matches_legacy_kernel() {
-        if !(is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512bitalg")
-            && is_x86_feature_detected!("avx512vbmi"))
-        {
+        if !(crate::has_avx512_bitalg() && is_x86_feature_detected!("avx512vbmi")) {
             return;
         }
         let invalids = [b'g', b'G', b'z', b'!', b'/', b':', b'@', 0x80, 0xFF];

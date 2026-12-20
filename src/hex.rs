@@ -1,5 +1,33 @@
 use crate::HEX_LOOKUP;
 
+#[cfg(any(feature = "python", test))]
+#[inline]
+pub(crate) fn validate_pair(a: &[u8], b: &[u8]) -> Result<(), &'static str> {
+    assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "aarch64")]
+    if crate::CURRENT_ALGO.load(std::sync::atomic::Ordering::Relaxed) != crate::ALGO_CLASSIC {
+        return unsafe { crate::neon_simd::validate_pair(a, b) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(
+        crate::CURRENT_ALGO.load(std::sync::atomic::Ordering::Relaxed),
+        crate::ALGO_NATIVE | crate::ALGO_AVX2 | crate::ALGO_AVX512
+    ) && is_x86_feature_detected!("avx2")
+    {
+        return unsafe { crate::x86_simd::validate_pair_avx2(a, b) };
+    }
+    validate_scalar(a, b)
+}
+
+#[cfg(any(feature = "python", test))]
+pub(crate) fn validate_scalar(a: &[u8], b: &[u8]) -> Result<(), &'static str> {
+    if a.iter().chain(b).all(u8::is_ascii_hexdigit) {
+        Ok(())
+    } else {
+        Err("hex string contains invalid char")
+    }
+}
+
 /// Branchless hex character to nibble conversion using lookup table
 /// Returns 0xFF for invalid characters
 #[inline(always)]

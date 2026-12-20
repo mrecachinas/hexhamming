@@ -489,27 +489,30 @@ unsafe fn hex_parse_tagged(chars: uint8x16_t, table: uint8x16x4_t) -> uint8x16_t
     vqtbl4q_u8(table, vsubq_u8(chars, vdupq_n_u8(b'0')))
 }
 
-/// Parse 32 chars of each input. Returns per-lane distance counts (two chars
-/// per lane, at most 8 when both inputs are valid) and the lane-wise minimum
-/// parsed value; a minimum below `HEX_TAG` means an invalid char.
-///
-/// SAFETY: `a` and `b` must each be valid for 32 readable bytes.
-#[inline(always)]
-unsafe fn tagged_block32(
-    a: *const u8,
-    b: *const u8,
-    table: uint8x16x4_t,
-) -> (uint8x16_t, uint8x16_t) {
-    let a_lo = hex_parse_tagged(vld1q_u8(a), table);
-    let b_lo = hex_parse_tagged(vld1q_u8(b), table);
-    let a_hi = hex_parse_tagged(vld1q_u8(a.add(16)), table);
-    let b_hi = hex_parse_tagged(vld1q_u8(b.add(16)), table);
-    let min = vminq_u8(vminq_u8(a_lo, b_lo), vminq_u8(a_hi, b_hi));
-    let count = vaddq_u8(
-        vcntq_u8(veorq_u8(a_lo, b_lo)),
-        vcntq_u8(veorq_u8(a_hi, b_hi)),
-    );
-    (count, min)
+#[cfg(any(feature = "python", test))]
+#[inline]
+pub(crate) unsafe fn validate_pair(a: &[u8], b: &[u8]) -> Result<(), &'static str> {
+    let table = vld1q_u8_x4(HEX_TAGGED.as_ptr());
+    let mut valid = vdupq_n_u8(0xff);
+    let mut i = 0;
+    while i + 64 <= a.len() {
+        for _ in 0..4 {
+            let left = hex_parse_tagged(vld1q_u8(a.as_ptr().add(i)), table);
+            let right = hex_parse_tagged(vld1q_u8(b.as_ptr().add(i)), table);
+            valid = vandq_u8(valid, vandq_u8(left, right));
+            i += 16;
+        }
+    }
+    while i + 16 <= a.len() {
+        let left = hex_parse_tagged(vld1q_u8(a.as_ptr().add(i)), table);
+        let right = hex_parse_tagged(vld1q_u8(b.as_ptr().add(i)), table);
+        valid = vandq_u8(valid, vandq_u8(left, right));
+        i += 16;
+    }
+    if vminvq_u8(valid) < HEX_TAG {
+        return Err("hex string contains invalid char");
+    }
+    crate::hex::validate_scalar(&a[i..], &b[i..])
 }
 
 /// Hex-string hamming distance using a tagged table parse.
@@ -571,304 +574,6 @@ pub unsafe fn hamming_distance_string_neon_lut(a: &[u8], b: &[u8]) -> Result<u64
         return Err("hex string contains invalid char");
     }
     Ok(difference)
-}
-
-/// Tagged-table variant of `hamming_distance_string_neon_pack_with_max`.
-///
-/// Keeps that kernel's block structure and check points exactly (eager
-/// 32-char blocks for tight thresholds, then batches of 31 blocks, then one
-/// 16-char chunk and a scalar tail). Both parses accept exactly the hex
-/// digits, and at every check point invalid input is tested before the
-/// threshold, so results match it for every input — including which of
-/// "invalid char" and "over max_dist" is reported first.
-/// Returns Ok(u64::MAX) when distance exceeds max_dist.
-#[inline]
-pub unsafe fn hamming_distance_string_neon_lut_with_max(
-    a: &[u8],
-    b: &[u8],
-    max_dist: u64,
-) -> Result<u64, &'static str> {
-    let length = a.len();
-
-    if length < 32 {
-        return hamming_distance_string_neon_with_max(a, b, max_dist);
-    }
-
-    let table = vld1q_u8_x4(HEX_TAGGED.as_ptr());
-    let zero = vdupq_n_u8(0);
-    let mut min = vdupq_n_u8(0xFF);
-    let mut i = 0usize;
-    let mut difference: u64 = 0;
-
-    let eager_blocks = if max_dist < 256 {
-        (max_dist as usize / 64) + 1
-    } else {
-        0
-    };
-    let mut eager = 0;
-    while eager < eager_blocks && i + 32 <= length {
-        let (count, block_min) = tagged_block32(a.as_ptr().add(i), b.as_ptr().add(i), table);
-        min = vminq_u8(min, block_min);
-        if vminvq_u8(min) < HEX_TAG {
-            return Err("hex string contains invalid char");
-        }
-        difference += vaddlvq_u8(count) as u64;
-        if difference > max_dist {
-            return Ok(u64::MAX);
-        }
-        i += 32;
-        eager += 1;
-    }
-
-    // 31 blocks of valid input add at most 31 * 8 = 248 per lane. Invalid
-    // input can overflow a lane, but then the validity check below returns
-    // before the sum is used.
-    const BATCH: usize = 31;
-    while i + 32 <= length {
-        let mut acc = zero;
-        let mut n = 0;
-        while n < BATCH && i + 32 <= length {
-            let (count, block_min) = tagged_block32(a.as_ptr().add(i), b.as_ptr().add(i), table);
-            min = vminq_u8(min, block_min);
-            acc = vaddq_u8(acc, count);
-            i += 32;
-            n += 1;
-        }
-        if vminvq_u8(min) < HEX_TAG {
-            return Err("hex string contains invalid char");
-        }
-        difference += vaddlvq_u8(acc) as u64;
-        if difference > max_dist {
-            return Ok(u64::MAX);
-        }
-    }
-
-    if i + 16 <= length {
-        let pa = hex_parse_tagged(vld1q_u8(a.as_ptr().add(i)), table);
-        let pb = hex_parse_tagged(vld1q_u8(b.as_ptr().add(i)), table);
-        if vminvq_u8(vminq_u8(pa, pb)) < HEX_TAG {
-            return Err("hex string contains invalid char");
-        }
-        difference += vaddlvq_u8(vcntq_u8(veorq_u8(pa, pb))) as u64;
-        i += 16;
-    }
-
-    while i < length {
-        let val1 = hex_char_to_nibble(*a.get_unchecked(i));
-        let val2 = hex_char_to_nibble(*b.get_unchecked(i));
-        if (val1 | val2) & 0xF0 != 0 {
-            return Err("hex string contains invalid char");
-        }
-        difference += *LOOKUP.get_unchecked((val1 ^ val2) as usize) as u64;
-        i += 1;
-    }
-
-    if difference > max_dist {
-        Ok(u64::MAX)
-    } else {
-        Ok(difference)
-    }
-}
-
-/// Like hamming_distance_string_neon_pack, but with early-exit at max_dist.
-/// Returns Ok(u64::MAX) when distance exceeds max_dist (caller treats as "not within").
-/// Superseded by `hamming_distance_string_neon_lut_with_max`; kept as the
-/// reference its tests compare against.
-#[cfg(test)]
-#[inline]
-pub unsafe fn hamming_distance_string_neon_pack_with_max(
-    a: &[u8],
-    b: &[u8],
-    max_dist: u64,
-) -> Result<u64, &'static str> {
-    let length = a.len();
-
-    if length < 32 {
-        // Fall back to scalar with early-exit for short inputs
-        return hamming_distance_string_neon_with_max(a, b, max_dist);
-    }
-
-    let fifteen_u = vdupq_n_u8(15);
-    let case_mask = vdupq_n_u8(0xDF);
-    let ascii_0 = vdupq_n_u8(b'0');
-    let seven = vdupq_n_u8(7);
-    let nine = vdupq_n_u8(9);
-    let ten = vdupq_n_u8(10);
-    let zero = vdupq_n_u8(0);
-
-    let mut i = 0usize;
-    let mut difference: u64 = 0;
-    let mut bad_acc = zero;
-
-    // Check enough initial blocks to cross a tight threshold under typical
-    // two-bits-per-nibble data. Larger thresholds go straight to batching.
-    let eager_blocks = if max_dist < 256 {
-        (max_dist as usize / 64) + 1
-    } else {
-        0
-    };
-    let mut eager = 0;
-    while eager < eager_blocks && i + 32 <= length {
-        let (packed, bad) = pack32_xor_neon(
-            a.as_ptr().add(i),
-            b.as_ptr().add(i),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-            fifteen_u,
-        );
-        bad_acc = vorrq_u8(bad_acc, bad);
-        if vmaxvq_u8(bad_acc) != 0 {
-            return Err("hex string contains invalid char");
-        }
-        difference += vaddlvq_u8(vcntq_u8(packed)) as u64;
-        if difference > max_dist {
-            return Ok(u64::MAX);
-        }
-        i += 32;
-        eager += 1;
-    }
-
-    // Each packed byte popcount is at most 8, so 31 iterations fit safely in
-    // u8 lanes (31 * 8 = 248) before one cross-lane reduction.
-    const BATCH: usize = 31;
-    while i + 32 <= length {
-        let mut acc = zero;
-        let mut n = 0;
-        while n < BATCH && i + 32 <= length {
-            let (packed, bad) = pack32_xor_neon(
-                a.as_ptr().add(i),
-                b.as_ptr().add(i),
-                case_mask,
-                ascii_0,
-                seven,
-                nine,
-                ten,
-                fifteen_u,
-            );
-            bad_acc = vorrq_u8(bad_acc, bad);
-            acc = vaddq_u8(acc, vcntq_u8(packed));
-            i += 32;
-            n += 1;
-        }
-        // Invalid hex chars take precedence over the max_dist sentinel.
-        if vmaxvq_u8(bad_acc) != 0 {
-            return Err("hex string contains invalid char");
-        }
-        difference += vaddlvq_u8(acc) as u64;
-        if difference > max_dist {
-            return Ok(u64::MAX);
-        }
-    }
-
-    // Handle remaining chars with the nibble-based approach
-    let popcnt_tbl = vld1q_u8([0u8, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4].as_ptr());
-    while i + 16 <= length {
-        let a_nib = hex_parse_neon(
-            vld1q_u8(a.as_ptr().add(i)),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-        let b_nib = hex_parse_neon(
-            vld1q_u8(b.as_ptr().add(i)),
-            case_mask,
-            ascii_0,
-            seven,
-            nine,
-            ten,
-        );
-        let bad = vcgtq_u8(vorrq_u8(a_nib, b_nib), fifteen_u);
-        if vmaxvq_u8(bad) != 0 {
-            return Err("hex string contains invalid char");
-        }
-        let xor = veorq_u8(a_nib, b_nib);
-        let cnt = vqtbl1q_u8(popcnt_tbl, xor);
-        difference += vaddlvq_u8(cnt) as u64;
-        i += 16;
-    }
-
-    // Scalar tail
-    while i < length {
-        let val1 = hex_char_to_nibble(*a.get_unchecked(i));
-        let val2 = hex_char_to_nibble(*b.get_unchecked(i));
-        if (val1 | val2) & 0xF0 != 0 {
-            return Err("hex string contains invalid char");
-        }
-        difference += *LOOKUP.get_unchecked((val1 ^ val2) as usize) as u64;
-        i += 1;
-    }
-
-    if difference > max_dist {
-        Ok(u64::MAX)
-    } else {
-        Ok(difference)
-    }
-}
-
-/// Like hamming_distance_string_neon, but with early-exit at max_dist.
-/// Used as fallback for inputs < 32 chars.
-#[inline]
-unsafe fn hamming_distance_string_neon_with_max(
-    a: &[u8],
-    b: &[u8],
-    max_dist: u64,
-) -> Result<u64, &'static str> {
-    let length = a.len();
-
-    let fifteen_u = vdupq_n_u8(15);
-    let case_mask = vdupq_n_u8(0xDF);
-    let ascii_0 = vdupq_n_u8(b'0');
-    let seven = vdupq_n_u8(7);
-    let nine = vdupq_n_u8(9);
-    let ten = vdupq_n_u8(10);
-    let popcnt_tbl = vld1q_u8([0u8, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4].as_ptr());
-
-    let mut i = 0usize;
-    let mut difference: u64 = 0;
-
-    while i + 16 <= length {
-        let a16 = vld1q_u8(a.as_ptr().add(i));
-        let b16 = vld1q_u8(b.as_ptr().add(i));
-
-        let a_nib = hex_parse_neon(a16, case_mask, ascii_0, seven, nine, ten);
-        let b_nib = hex_parse_neon(b16, case_mask, ascii_0, seven, nine, ten);
-
-        let bad = vcgtq_u8(vorrq_u8(a_nib, b_nib), fifteen_u);
-        if vmaxvq_u8(bad) != 0 {
-            return Err("hex string contains invalid char");
-        }
-
-        let xor = veorq_u8(a_nib, b_nib);
-        let cnt = vqtbl1q_u8(popcnt_tbl, xor);
-        difference += vaddlvq_u8(cnt) as u64;
-
-        if difference > max_dist {
-            return Ok(u64::MAX);
-        }
-        i += 16;
-    }
-
-    // Scalar tail
-    while i < length {
-        let val1 = hex_char_to_nibble(*a.get_unchecked(i));
-        let val2 = hex_char_to_nibble(*b.get_unchecked(i));
-        if (val1 | val2) & 0xF0 != 0 {
-            return Err("hex string contains invalid char");
-        }
-        difference += *LOOKUP.get_unchecked((val1 ^ val2) as usize) as u64;
-        i += 1;
-    }
-
-    if difference > max_dist {
-        Ok(u64::MAX)
-    } else {
-        Ok(difference)
-    }
 }
 
 #[cfg(test)]
@@ -980,10 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn lut_with_max_matches_pack_with_max() {
-        // Randomized lengths, thresholds, near/far pairs and invalid bytes at
-        // random positions: every result, including which of "invalid" and
-        // "over max_dist" wins, must match the pack kernel.
+    fn threshold_matches_validated_distance() {
         let mut state = 0xC0FFEEu64;
         let mut next = move |bound: usize| -> usize {
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -992,7 +694,7 @@ mod tests {
             v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             ((v ^ (v >> 31)) % bound as u64) as usize
         };
-        let (mut invalid_despite_crossing, mut crossing_despite_invalid) = (0, 0);
+        let mut invalid_despite_crossing = 0;
         let (mut over, mut within) = (0, 0);
         for trial in 0..6000u64 {
             let len = 32 + next(1100);
@@ -1017,12 +719,17 @@ mod tests {
                 2 => [0, 63, 64, 127, 128, 255, 256, 257][next(8)],
                 _ => u64::MAX,
             };
-            let expected = unsafe { hamming_distance_string_neon_pack_with_max(&a, &b, max_dist) };
-            let got = unsafe { hamming_distance_string_neon_lut_with_max(&a, &b, max_dist) };
+            let expected = hamming_distance_string_classic(&a, &b).map(|d| {
+                if d > max_dist {
+                    u64::MAX
+                } else {
+                    d
+                }
+            });
+            let got = crate::hamming_distance_string_dispatch_with_max(&a, &b, max_dist);
             assert_eq!(got, expected, "trial={trial} len={len} max_dist={max_dist}");
 
-            // Classify against a per-char scan so the generator provably hits
-            // the cases where block structure decides precedence.
+            // Ensure the generator covers invalid input after the cutoff.
             let first_bad = (0..len)
                 .find(|&i| (hex_char_to_nibble(a[i]) | hex_char_to_nibble(b[i])) & 0xF0 != 0);
             let prefix: u64 = (0..first_bad.unwrap_or(len))
@@ -1030,14 +737,12 @@ mod tests {
                 .sum();
             match (got, first_bad) {
                 (Err(_), Some(_)) if prefix > max_dist => invalid_despite_crossing += 1,
-                (Ok(u64::MAX), Some(_)) => crossing_despite_invalid += 1,
                 (Ok(u64::MAX), None) => over += 1,
                 (Ok(_), None) => within += 1,
                 _ => {}
             }
         }
         assert!(invalid_despite_crossing > 50, "{invalid_despite_crossing}");
-        assert!(crossing_despite_invalid > 50, "{crossing_despite_invalid}");
         assert!(over > 50 && within > 50, "over={over} within={within}");
     }
 
@@ -1047,7 +752,7 @@ mod tests {
             let a = random_hex(len, 11);
             let b = random_hex(len, 12);
             let full = unsafe { hamming_distance_string_neon_lut(&a, &b) };
-            let with_max = unsafe { hamming_distance_string_neon_lut_with_max(&a, &b, u64::MAX) };
+            let with_max = crate::hamming_distance_string_dispatch_with_max(&a, &b, u64::MAX);
             assert_eq!(full, with_max, "len={len}");
         }
     }
@@ -1140,88 +845,6 @@ mod tests {
             assert_eq!(
                 hamming_distance_string_neon_pack(a.as_bytes(), b.as_bytes()).unwrap(),
                 hamming_distance_string_classic(a.as_bytes(), b.as_bytes()).unwrap()
-            );
-        }
-    }
-
-    #[test]
-    fn neon_pack_with_max_agrees_with_full() {
-        // _with_max(max=u64::MAX) should return same result as full pass
-        let lengths: &[usize] = &[64, 96, 128, 256, 1024];
-        for &len in lengths {
-            let a = "f".repeat(len);
-            let b = "0".repeat(len);
-            unsafe {
-                let full = hamming_distance_string_neon_pack(a.as_bytes(), b.as_bytes()).unwrap();
-                let with_max = hamming_distance_string_neon_pack_with_max(
-                    a.as_bytes(),
-                    b.as_bytes(),
-                    u64::MAX,
-                )
-                .unwrap();
-                assert_eq!(
-                    full, with_max,
-                    "mismatch at len={}: full={} with_max={}",
-                    len, full, with_max
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn neon_pack_with_max_returns_sentinel() {
-        // Returns u64::MAX when actual distance > max_dist
-        let lengths: &[usize] = &[64, 96, 128, 256, 1024];
-        for &len in lengths {
-            let a = "f".repeat(len);
-            let b = "0".repeat(len);
-            unsafe {
-                let result =
-                    hamming_distance_string_neon_pack_with_max(a.as_bytes(), b.as_bytes(), 1)
-                        .unwrap();
-                assert_eq!(
-                    result,
-                    u64::MAX,
-                    "expected sentinel for len={}, got {}",
-                    len,
-                    result
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn neon_pack_with_max_returns_actual() {
-        // Returns actual distance when <= max_dist
-        let lengths: &[usize] = &[64, 96, 128, 256, 1024];
-        for &len in lengths {
-            let a = "f".repeat(len);
-            let b = "0".repeat(len);
-            let expected = len as u64 * 4;
-            unsafe {
-                let result = hamming_distance_string_neon_pack_with_max(
-                    a.as_bytes(),
-                    b.as_bytes(),
-                    expected + 100,
-                )
-                .unwrap();
-                assert_eq!(
-                    result, expected,
-                    "mismatch at len={}: expected {} got {}",
-                    len, expected, result
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn neon_pack_with_max_invalid_chars() {
-        unsafe {
-            let a = "z".repeat(64);
-            let b = "0".repeat(64);
-            assert!(
-                hamming_distance_string_neon_pack_with_max(a.as_bytes(), b.as_bytes(), 100)
-                    .is_err()
             );
         }
     }

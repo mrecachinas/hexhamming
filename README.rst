@@ -118,8 +118,9 @@ You use it in the exact same way as before, except you pass in a byte string.
     24
 
 
-We also provide a method for a quick boolean check of whether two hexadecimal strings
-are within a given Hamming distance.
+We also provide a boolean check for whether two hexadecimal strings are
+within a given Hamming distance. Both strings are validated in full, even
+when they are identical or the distance already exceeds the limit.
 
 ::
 
@@ -144,7 +145,7 @@ of the second bytes string.
 
 There are three functions that return different results, depending on what is needed by the application.
 
-``check_bytes_arrays_first_within_dist`` returns the index of the first element that has a hamming distance less than ``max_dist``.
+``check_bytes_arrays_first_within_dist`` returns the index of the first element with a Hamming distance at most ``max_dist``.
 
 ::
 
@@ -154,7 +155,7 @@ There are three functions that return different results, depending on what is ne
 
 
 ``check_bytes_arrays_best_within_dist`` returns a tuple with the distance and the index of the element that has the lowest hamming
-distance less than ``max_dist``, or ``(-1,-1)`` if none do.
+distance at most ``max_dist``, or ``(-1,-1)`` if none do.
 
 ::
 
@@ -167,7 +168,7 @@ distance less than ``max_dist``, or ``(-1,-1)`` if none do.
 
 
 ``check_bytes_arrays_all_within_dist`` returns a list of tuples with the distance and the index of the element that have a hamming
-distance less than ``max_dist``, or ``[]`` if none do.
+distance at most ``max_dist``, or ``[]`` if none do.
 
 ::
 
@@ -251,7 +252,7 @@ and validates the records once and can optionally build a Multi-Index Hashing
     >>> records = b"\xaa\xaa\xbb\xbb\xcc\xcc\xdd\xdd\xee\xee\xff\xff"
     >>> cat = hexhamming.Catalog(records, 2, index=True)
     >>> len(cat), cat.width, cat.has_index
-    (6, 2, True)
+    (6, 2, False)
     >>> cat.first_within(b"\xff\xff", 4)
     1
     >>> cat.best_within(b"\xef\xfe", 4)
@@ -264,8 +265,13 @@ functions while avoiding repeated catalog buffer acquisition. ``index=True`` is
 best for large, mostly static catalogs queried repeatedly at small Hamming
 radii, such as near-duplicate lookups on 64- or 256-bit perceptual hashes. For
 each query the catalog estimates whether probing the index or scanning
-linearly is faster and uses the cheaper one. Widths that cannot be indexed
-within the memory cap always scan. Either way the results, including
+linearly is faster. If a query encounters crowded buckets, it switches to
+a scan rather than repeatedly checking the same records. ``index=True``
+requests an index but does not guarantee one: ``has_index`` is false when
+even exact probes are estimated to cost more than a scan (as in the small
+example above), when more than 64 tables are needed, or when the tables
+and temporary placement cursors would exceed 256 MiB. This budget excludes
+the catalog's own copy of the records. Either way the results, including
 tie-breaking, are identical to the free functions.
 
 Measured on an Apple M4 Max with 1M records, ``best_within`` for one query
@@ -384,7 +390,8 @@ exact midpoint / all            215.2         422.7
 Python API
 ~~~~~~~~~~
 
-These include the Python call, argument parsing and buffer access:
+These historical measurements include the Python call, argument parsing and
+buffer access. The early-exit hex measurement predates full input validation.
 
 =====================================================  =========
 Name                                                   Mean (ns)
@@ -446,9 +453,12 @@ hex [1024 chars]             79.9      1,732.2   21.67×
 
 For small ``str`` and ``bytes`` inputs, the call itself dominates (roughly
 30 ns on this machine). For large inputs (1024+ chars, 16384-element arrays),
-computation dominates and Python overhead is negligible. Byte operations
-release the GIL at 16 KiB, while immutable strings use a zero-copy detached
-path from 4 KiB. Array wrappers release the GIL at 64 KiB. Array scans run on
+computation dominates and Python overhead is negligible. Immutable ``bytes``
+can release the GIL at 16 KiB for pair comparisons and 64 KiB for single-query
+array scans. Strings use a zero-copy detached path from 4 KiB. Other buffer
+inputs stay attached on standard Python and are copied on free-threaded
+Python. Do not mutate a buffer through another alias or native thread while
+it is being read or copied. Array scans run on
 a built-in thread pool from 512 KiB for widths with a block scanner
 (8/16/32/64 bytes) and from 64 KiB for other widths, the measured crossovers
 on this machine. Set ``HEXHAMMING_NUM_THREADS`` to limit the pool (``1``

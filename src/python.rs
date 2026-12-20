@@ -1,9 +1,5 @@
-use crate::hex::hex_char_to_nibble;
 use crate::CURRENT_ALGO;
-use crate::{
-    hamming_distance_bytes_dispatch, hamming_distance_string_dispatch,
-    hamming_distance_string_dispatch_with_max, LOOKUP,
-};
+use crate::{hamming_distance_string_dispatch, hamming_distance_string_dispatch_with_max};
 #[cfg(target_arch = "x86_64")]
 use crate::{ALGO_AVX2, ALGO_AVX512, ALGO_SSE41};
 
@@ -30,14 +26,8 @@ use pyo3::types::{PyBytes, PyBytesMethods};
 
 /// Minimum input length (bytes/chars) before it is worth releasing the GIL.
 ///
-/// Releasing and reacquiring the GIL (and, for the string API, copying the
-/// input into owned buffers so the closure satisfies `Ungil`) costs on the
-/// order of tens to hundreds of nanoseconds. For small inputs — the common
-/// case for this library — the distance computation itself is only a few ns,
-/// so that overhead dominates. Below this threshold we compute directly on the
-/// borrowed bytes while holding the GIL (sound: the borrow is valid for the
-/// whole synchronous call). Above it, releasing the GIL lets other Python
-/// threads make progress and the copy is amortized.
+/// Small calls cost less than a detach/attach round trip. Large calls can
+/// detach when their inputs are immutable or have been copied.
 const STRING_GIL_RELEASE_THRESHOLD: usize = 4096;
 const BYTES_GIL_RELEASE_THRESHOLD: usize = 16 * 1024;
 const ARRAY_GIL_RELEASE_THRESHOLD: usize = 64 * 1024;
@@ -51,6 +41,16 @@ struct SimpleByteBuffer {
     raw: ffi::Py_buffer,
     acquired: bool,
     _pin: PhantomPinned,
+}
+
+/// SAFETY: `raw` is a live buffer export with a valid format pointer, if set.
+pub(crate) unsafe fn is_byte_buffer(raw: &ffi::Py_buffer, writable: bool) -> bool {
+    raw.itemsize == 1
+        && if raw.format.is_null() {
+            writable
+        } else {
+            <u8 as Element>::is_compatible_format(CStr::from_ptr(raw.format))
+        }
 }
 
 /// Whether `obj` exposes the buffer protocol at all, to pick an error message
@@ -119,13 +119,7 @@ impl SimpleByteBuffer {
         if writable && this.raw.readonly != 0 {
             return Err(PyValueError::new_err("output must be writable"));
         }
-        let compatible_format = if this.raw.format.is_null() {
-            writable
-        } else {
-            let format = unsafe { CStr::from_ptr(this.raw.format) };
-            <u8 as Element>::is_compatible_format(format)
-        };
-        if this.raw.itemsize != 1 || !compatible_format {
+        if !unsafe { is_byte_buffer(&this.raw, writable) } {
             let message = if writable {
                 "output must be a byte buffer (itemsize 1)"
             } else {
@@ -146,6 +140,7 @@ impl SimpleByteBuffer {
 
     /// SAFETY: the pinned guard keeps the exported buffer alive and stationary
     /// for the returned slice's lifetime.
+    #[cfg(not(Py_GIL_DISABLED))]
     #[inline]
     unsafe fn as_slice(self: Pin<&Self>) -> &[u8] {
         let raw = &self.get_ref().raw;
@@ -189,7 +184,25 @@ fn copy_byte_buffer(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     }
     let mut buf = std::pin::pin!(SimpleByteBuffer::new());
     buf.as_mut().acquire(obj)?;
-    Ok(unsafe { buf.as_ref().as_slice() }.to_vec())
+    #[cfg(not(Py_GIL_DISABLED))]
+    return Ok(unsafe { buf.as_ref().as_slice() }.to_vec());
+
+    #[cfg(Py_GIL_DISABLED)]
+    {
+        // Copy via the buffer protocol, never forming a Rust slice over
+        // potentially mutable storage without the GIL.
+        let raw = &buf.as_ref().get_ref().raw;
+        let mut copy = vec![0u8; raw.len as usize];
+        if !copy.is_empty() {
+            let rc = pyo3::sync::critical_section::with_critical_section(obj, || unsafe {
+                ffi::PyBuffer_ToContiguous(copy.as_mut_ptr().cast(), raw, raw.len, b'C' as _)
+            });
+            if rc != 0 {
+                return Err(PyErr::fetch(obj.py()));
+            }
+        }
+        Ok(copy)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -254,13 +267,11 @@ impl PyCatalog {
     #[new]
     #[pyo3(signature = (records, width, index=false))]
     fn new(records: &Bound<'_, PyAny>, width: usize, index: bool) -> PyResult<Self> {
+        let py = records.py();
         let records = copy_byte_buffer(records)?;
-        let inner = if index {
-            crate::Catalog::with_index(&records, width)
-        } else {
-            crate::Catalog::new(&records, width)
-        }
-        .map_err(PyValueError::new_err)?;
+        let inner = py
+            .detach(move || crate::Catalog::try_from_owned(records, width, index))
+            .map_err(PyValueError::new_err)?;
         Ok(Self { inner })
     }
 
@@ -443,52 +454,27 @@ fn hamming_distance_bytes(
     a: &Bound<'_, PyAny>,
     b: &Bound<'_, PyAny>,
 ) -> PyResult<u64> {
-    if let (Some(a_slice), Some(b_slice)) = (exact_bytes(a), exact_bytes(b)) {
-        if a_slice.len() != b_slice.len() {
-            return Err(PyValueError::new_err("bytes are NOT the same length"));
-        }
-        if a_slice.is_empty() {
-            return Ok(0);
-        }
-        if a_slice.len() < BYTES_GIL_RELEASE_THRESHOLD {
-            return Ok(hamming_distance_bytes_dispatch(a_slice, b_slice, -1));
-        }
-    }
-
-    let mut buf_a = std::pin::pin!(SimpleByteBuffer::new());
-    let mut buf_b = std::pin::pin!(SimpleByteBuffer::new());
-    buf_a.as_mut().acquire(a)?;
-    buf_b.as_mut().acquire(b)?;
-    let (a_slice, b_slice) = unsafe { (buf_a.as_ref().as_slice(), buf_b.as_ref().as_slice()) };
-
-    if a_slice.len() != b_slice.len() {
-        return Err(PyValueError::new_err("bytes are NOT the same length"));
-    }
-    if a_slice.is_empty() {
-        return Ok(0);
-    }
-
-    // Small inputs: skip the GIL round-trip (already zero-copy via PyBuffer).
-    let result = if a_slice.len() < BYTES_GIL_RELEASE_THRESHOLD {
-        hamming_distance_bytes_dispatch(a_slice, b_slice, -1)
-    } else {
-        py.detach(move || hamming_distance_bytes_dispatch(a_slice, b_slice, -1))
-    };
-    Ok(result)
+    with_byte_pair(
+        py,
+        a,
+        b,
+        BYTES_GIL_RELEASE_THRESHOLD,
+        crate::bytes_hamming_distance,
+    )
 }
 
 // ---------------------------------------------------------------------------
-// §1 + §10: check_hexstrings_within_dist — SIMD for len>=64
+// check_hexstrings_within_dist
 // ---------------------------------------------------------------------------
 
 /// Check if two hex strings are within a specified Hamming distance.
 ///
-/// For `len >= 64` uses the SIMD path (full distance then compare).
-/// For shorter strings uses scalar with early termination.
+/// Both strings are validated in full.
 #[pyfunction]
 #[pyo3(signature = (a, b, max_dist), pass_module)]
 fn check_hexstrings_within_dist(
     _module: &Bound<'_, PyModule>,
+    py: Python<'_>,
     a: &str,
     b: &str,
     max_dist: i64,
@@ -496,80 +482,19 @@ fn check_hexstrings_within_dist(
     if max_dist < 0 {
         return Err(PyValueError::new_err("`max_dist` must be >0"));
     }
-    let max_dist_u64 = max_dist as u64;
-
     if a.len() != b.len() {
         return Err(PyValueError::new_err("strings are NOT the same length"));
     }
-    if a == b {
-        return Ok(true);
-    }
-    // Max possible hamming distance per hex char is 4
-    if max_dist_u64 >= (a.len() as u64) * 4 {
-        return Ok(true);
-    }
-
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-
-    // §1: SIMD path for long inputs — compute distance with early-exit
-    if a_bytes.len() >= 64 {
-        let dist = hamming_distance_string_dispatch_with_max(a_bytes, b_bytes, max_dist_u64)
-            .map_err(PyValueError::new_err)?;
-        return Ok(dist != u64::MAX);
-    }
-
-    // Scalar path with early termination for short inputs
-    let len = a_bytes.len();
-    let mut result: u64 = 0;
-    let mut i = 0;
-
-    // Process 4 chars at a time
-    while i + 4 <= len {
-        unsafe {
-            let val1_0 = hex_char_to_nibble(*a_bytes.get_unchecked(i));
-            let val2_0 = hex_char_to_nibble(*b_bytes.get_unchecked(i));
-            let val1_1 = hex_char_to_nibble(*a_bytes.get_unchecked(i + 1));
-            let val2_1 = hex_char_to_nibble(*b_bytes.get_unchecked(i + 1));
-            let val1_2 = hex_char_to_nibble(*a_bytes.get_unchecked(i + 2));
-            let val2_2 = hex_char_to_nibble(*b_bytes.get_unchecked(i + 2));
-            let val1_3 = hex_char_to_nibble(*a_bytes.get_unchecked(i + 3));
-            let val2_3 = hex_char_to_nibble(*b_bytes.get_unchecked(i + 3));
-
-            let invalid =
-                (val1_0 | val2_0 | val1_1 | val2_1 | val1_2 | val2_2 | val1_3 | val2_3) & 0xF0;
-            if invalid != 0 {
-                return Err(PyValueError::new_err("hex string contains invalid char"));
-            }
-
-            result += *LOOKUP.get_unchecked((val1_0 ^ val2_0) as usize) as u64
-                + *LOOKUP.get_unchecked((val1_1 ^ val2_1) as usize) as u64
-                + *LOOKUP.get_unchecked((val1_2 ^ val2_2) as usize) as u64
-                + *LOOKUP.get_unchecked((val1_3 ^ val2_3) as usize) as u64;
-        }
-        if result > max_dist_u64 {
-            return Ok(false);
-        }
-        i += 4;
-    }
-
-    // Handle remaining chars
-    while i < len {
-        unsafe {
-            let val1 = hex_char_to_nibble(*a_bytes.get_unchecked(i));
-            let val2 = hex_char_to_nibble(*b_bytes.get_unchecked(i));
-            if (val1 | val2) & 0xF0 != 0 {
-                return Err(PyValueError::new_err("hex string contains invalid char"));
-            }
-            result += *LOOKUP.get_unchecked((val1 ^ val2) as usize) as u64;
-        }
-        if result > max_dist_u64 {
-            return Ok(false);
-        }
-        i += 1;
-    }
-
-    Ok(true)
+    let compute =
+        || hamming_distance_string_dispatch_with_max(a.as_bytes(), b.as_bytes(), max_dist as u64);
+    let distance = if a.len() >= STRING_GIL_RELEASE_THRESHOLD {
+        py.detach(compute)
+    } else {
+        compute()
+    };
+    distance
+        .map(|d| d != u64::MAX)
+        .map_err(PyValueError::new_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -590,43 +515,15 @@ fn check_bytes_within_dist(
     b: &Bound<'_, PyAny>,
     max_dist: i64,
 ) -> PyResult<bool> {
-    if let (Some(a_slice), Some(b_slice)) = (exact_bytes(a), exact_bytes(b)) {
-        if a_slice.is_empty() || b_slice.is_empty() {
-            return Err(PyValueError::new_err("array size must be >0"));
+    with_byte_pair(py, a, b, BYTES_GIL_RELEASE_THRESHOLD, |a, b| {
+        if a.is_empty() || b.is_empty() {
+            return Err("array size must be >0");
         }
         if max_dist < 0 {
-            return Err(PyValueError::new_err("`max_dist` must be >=0"));
+            return Err("`max_dist` must be >=0");
         }
-        if a_slice.len() != b_slice.len() {
-            return Err(PyValueError::new_err("array sizes need to be the same"));
-        }
-        if a_slice.len() < BYTES_GIL_RELEASE_THRESHOLD {
-            return Ok(hamming_distance_bytes_dispatch(a_slice, b_slice, max_dist) != u64::MAX);
-        }
-    }
-
-    let mut buf_a = std::pin::pin!(SimpleByteBuffer::new());
-    let mut buf_b = std::pin::pin!(SimpleByteBuffer::new());
-    buf_a.as_mut().acquire(a)?;
-    buf_b.as_mut().acquire(b)?;
-    let (a_slice, b_slice) = unsafe { (buf_a.as_ref().as_slice(), buf_b.as_ref().as_slice()) };
-
-    if a_slice.is_empty() || b_slice.is_empty() {
-        return Err(PyValueError::new_err("array size must be >0"));
-    }
-    if max_dist < 0 {
-        return Err(PyValueError::new_err("`max_dist` must be >=0"));
-    }
-    if a_slice.len() != b_slice.len() {
-        return Err(PyValueError::new_err("array sizes need to be the same"));
-    }
-
-    let result = if a_slice.len() < BYTES_GIL_RELEASE_THRESHOLD {
-        hamming_distance_bytes_dispatch(a_slice, b_slice, max_dist)
-    } else {
-        py.detach(move || hamming_distance_bytes_dispatch(a_slice, b_slice, max_dist))
-    };
-    Ok(result != u64::MAX)
+        crate::bytes_within_dist(a, b, max_dist)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -663,65 +560,14 @@ fn check_bytes_arrays_first_within_dist(
     elem_to_compare: &Bound<'_, PyAny>,
     max_dist: i64,
 ) -> PyResult<i64> {
-    if let (Some(big_slice), Some(small_slice)) =
-        (exact_bytes(array_of_elems), exact_bytes(elem_to_compare))
-    {
-        if small_slice.is_empty() {
-            return Err(PyValueError::new_err("`elem_to_compare` size must be >0"));
-        }
-        if max_dist < 0 {
-            return Err(PyValueError::new_err("`max_dist` must be >=0"));
-        }
-        if big_slice.len() % small_slice.len() != 0 {
-            return Err(PyValueError::new_err(
-                "`array_of_elems` size must be multiplier of `elem_to_compare`",
-            ));
-        }
-        if big_slice.len() < ARRAY_GIL_RELEASE_THRESHOLD {
-            return Ok(
-                crate::bytes_array_first_within_dist(big_slice, small_slice, max_dist)
-                    .ok()
-                    .flatten()
-                    .map(|i| i as i64)
-                    .unwrap_or(-1),
-            );
-        }
-    }
-
-    let mut buf_big = std::pin::pin!(SimpleByteBuffer::new());
-    let mut buf_small = std::pin::pin!(SimpleByteBuffer::new());
-    buf_big.as_mut().acquire(array_of_elems)?;
-    buf_small.as_mut().acquire(elem_to_compare)?;
-    let big_slice = unsafe { buf_big.as_ref().as_slice() };
-    let small_slice = unsafe { buf_small.as_ref().as_slice() };
-
-    if small_slice.is_empty() {
-        return Err(PyValueError::new_err("`elem_to_compare` size must be >0"));
-    }
-    if max_dist < 0 {
-        return Err(PyValueError::new_err("`max_dist` must be >=0"));
-    }
-    if big_slice.len() % small_slice.len() != 0 {
-        return Err(PyValueError::new_err(
-            "`array_of_elems` size must be multiplier of `elem_to_compare`",
-        ));
-    }
-
-    let calculate = || {
-        // `first` is always serial because its early exit beats parallel setup
-        // for early and common matches.
-        crate::bytes_array_first_within_dist(big_slice, small_slice, max_dist)
-            .ok()
-            .flatten()
-            .map(|i| i as i64)
-            .unwrap_or(-1)
-    };
-    let result = if big_slice.len() < ARRAY_GIL_RELEASE_THRESHOLD {
-        calculate()
-    } else {
-        py.detach(calculate)
-    };
-    Ok(result)
+    with_array_query(
+        py,
+        array_of_elems,
+        elem_to_compare,
+        max_dist,
+        crate::bytes_array_first_within_dist,
+    )
+    .map(|hit| hit.map_or(-1, |i| i as i64))
 }
 
 // ---------------------------------------------------------------------------
@@ -741,63 +587,14 @@ fn check_bytes_arrays_best_within_dist(
     elem_to_compare: &Bound<'_, PyAny>,
     max_dist: i64,
 ) -> PyResult<(i64, i64)> {
-    if let (Some(big_slice), Some(small_slice)) =
-        (exact_bytes(array_of_elems), exact_bytes(elem_to_compare))
-    {
-        if small_slice.is_empty() {
-            return Err(PyValueError::new_err("`elem_to_compare` size must be >0"));
-        }
-        if max_dist < 0 {
-            return Err(PyValueError::new_err("`max_dist` must be >=0"));
-        }
-        if big_slice.len() % small_slice.len() != 0 {
-            return Err(PyValueError::new_err(
-                "`array_of_elems` size must be multiplier of `elem_to_compare`",
-            ));
-        }
-        if big_slice.len() < ARRAY_GIL_RELEASE_THRESHOLD {
-            return Ok(
-                crate::bytes_array_best_within_dist(big_slice, small_slice, max_dist)
-                    .ok()
-                    .flatten()
-                    .map(|(distance, index)| (distance as i64, index as i64))
-                    .unwrap_or((-1, -1)),
-            );
-        }
-    }
-
-    let mut buf_big = std::pin::pin!(SimpleByteBuffer::new());
-    let mut buf_small = std::pin::pin!(SimpleByteBuffer::new());
-    buf_big.as_mut().acquire(array_of_elems)?;
-    buf_small.as_mut().acquire(elem_to_compare)?;
-    let big_slice = unsafe { buf_big.as_ref().as_slice() };
-    let small_slice = unsafe { buf_small.as_ref().as_slice() };
-
-    if small_slice.is_empty() {
-        return Err(PyValueError::new_err("`elem_to_compare` size must be >0"));
-    }
-    if max_dist < 0 {
-        return Err(PyValueError::new_err("`max_dist` must be >=0"));
-    }
-    if big_slice.len() % small_slice.len() != 0 {
-        return Err(PyValueError::new_err(
-            "`array_of_elems` size must be multiplier of `elem_to_compare`",
-        ));
-    }
-
-    let calculate = || {
-        crate::bytes_array_best_within_dist(big_slice, small_slice, max_dist)
-            .ok()
-            .flatten()
-            .map(|(d, i)| (d as i64, i as i64))
-            .unwrap_or((-1, -1))
-    };
-    let result = if big_slice.len() < ARRAY_GIL_RELEASE_THRESHOLD {
-        calculate()
-    } else {
-        py.detach(calculate)
-    };
-    Ok(result)
+    with_array_query(
+        py,
+        array_of_elems,
+        elem_to_compare,
+        max_dist,
+        crate::bytes_array_best_within_dist,
+    )
+    .map(|hit| hit.map_or((-1, -1), |(d, i)| (d as i64, i as i64)))
 }
 
 // ---------------------------------------------------------------------------
@@ -815,64 +612,58 @@ fn check_bytes_arrays_all_within_dist(
     array_of_elems: &Bound<'_, PyAny>,
     elem_to_compare: &Bound<'_, PyAny>,
     max_dist: i64,
-) -> PyResult<Vec<(u64, u64)>> {
-    if let (Some(big_slice), Some(small_slice)) =
-        (exact_bytes(array_of_elems), exact_bytes(elem_to_compare))
-    {
-        if small_slice.is_empty() {
-            return Err(PyValueError::new_err("`elem_to_compare` size must be >0"));
-        }
-        if max_dist < 0 {
-            return Err(PyValueError::new_err("`max_dist` must be >=0"));
-        }
-        if big_slice.len() % small_slice.len() != 0 {
-            return Err(PyValueError::new_err(
-                "`array_of_elems` size must be multiplier of `elem_to_compare`",
-            ));
-        }
-        if big_slice.len() < ARRAY_GIL_RELEASE_THRESHOLD {
-            return Ok(
-                crate::bytes_array_all_within_dist(big_slice, small_slice, max_dist)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(distance, index)| (distance, index as u64))
-                    .collect(),
-            );
-        }
-    }
+) -> PyResult<Vec<(u64, usize)>> {
+    with_array_query(
+        py,
+        array_of_elems,
+        elem_to_compare,
+        max_dist,
+        crate::bytes_array_all_within_dist,
+    )
+}
 
-    let mut buf_big = std::pin::pin!(SimpleByteBuffer::new());
-    let mut buf_small = std::pin::pin!(SimpleByteBuffer::new());
-    buf_big.as_mut().acquire(array_of_elems)?;
-    buf_small.as_mut().acquire(elem_to_compare)?;
-    let big_slice = unsafe { buf_big.as_ref().as_slice() };
-    let small_slice = unsafe { buf_small.as_ref().as_slice() };
+fn with_array_query<R: Send>(
+    py: Python<'_>,
+    records: &Bound<'_, PyAny>,
+    query: &Bound<'_, PyAny>,
+    max_dist: i64,
+    scan: impl FnOnce(&[u8], &[u8], i64) -> Result<R, &'static str> + Send,
+) -> PyResult<R> {
+    with_byte_pair(
+        py,
+        records,
+        query,
+        ARRAY_GIL_RELEASE_THRESHOLD,
+        |big, small| {
+            if small.is_empty() {
+                return Err("`elem_to_compare` size must be >0");
+            }
+            if max_dist < 0 {
+                return Err("`max_dist` must be >=0");
+            }
+            if big.len() % small.len() != 0 {
+                return Err("`array_of_elems` size must be multiplier of `elem_to_compare`");
+            }
+            scan(big, small, max_dist)
+        },
+    )
+}
 
-    if small_slice.is_empty() {
-        return Err(PyValueError::new_err("`elem_to_compare` size must be >0"));
-    }
-    if max_dist < 0 {
-        return Err(PyValueError::new_err("`max_dist` must be >=0"));
-    }
-    if big_slice.len() % small_slice.len() != 0 {
-        return Err(PyValueError::new_err(
-            "`array_of_elems` size must be multiplier of `elem_to_compare`",
-        ));
-    }
-
-    let calculate = || {
-        crate::bytes_array_all_within_dist(big_slice, small_slice, max_dist)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(d, i)| (d, i as u64))
-            .collect::<Vec<(u64, u64)>>()
-    };
-    let results = if big_slice.len() < ARRAY_GIL_RELEASE_THRESHOLD {
-        calculate()
-    } else {
-        py.detach(calculate)
-    };
-    Ok(results)
+fn with_byte_pair<R: Send>(
+    py: Python<'_>,
+    a: &Bound<'_, PyAny>,
+    b: &Bound<'_, PyAny>,
+    threshold: usize,
+    f: impl FnOnce(&[u8], &[u8]) -> Result<R, &'static str> + Send,
+) -> PyResult<R> {
+    with_two_readonly_buffers(a, b, |a, b, can_detach| {
+        let result = if can_detach && a.len() >= threshold {
+            py.detach(|| f(a, b))
+        } else {
+            f(a, b)
+        };
+        result.map_err(PyValueError::new_err)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -889,14 +680,19 @@ where
     if let (Some(a_slice), Some(b_slice)) = (exact_bytes(a), exact_bytes(b)) {
         return f(a_slice, b_slice, true);
     }
-    let mut buf_a = std::pin::pin!(SimpleByteBuffer::new());
-    let mut buf_b = std::pin::pin!(SimpleByteBuffer::new());
-    buf_a.as_mut().acquire(a)?;
-    buf_b.as_mut().acquire(b)?;
-    let (a_slice, b_slice) = unsafe { (buf_a.as_ref().as_slice(), buf_b.as_ref().as_slice()) };
-    // General buffer-protocol inputs may be writable. Keep the GIL attached
-    // while reading them so another Python thread cannot mutate the storage.
-    f(a_slice, b_slice, false)
+    #[cfg(Py_GIL_DISABLED)]
+    return f(&catalog_query(a)?, &catalog_query(b)?, true);
+    #[cfg(not(Py_GIL_DISABLED))]
+    {
+        let mut buf_a = std::pin::pin!(SimpleByteBuffer::new());
+        let mut buf_b = std::pin::pin!(SimpleByteBuffer::new());
+        buf_a.as_mut().acquire(a)?;
+        buf_b.as_mut().acquire(b)?;
+        let (a_slice, b_slice) = unsafe { (buf_a.as_ref().as_slice(), buf_b.as_ref().as_slice()) };
+        // General buffer-protocol inputs may be writable. Keep the GIL attached
+        // while reading them so another Python thread cannot mutate the storage.
+        f(a_slice, b_slice, false)
+    }
 }
 
 #[inline]
@@ -940,18 +736,8 @@ fn hamming_distances_bytes(
     b: &Bound<'_, PyAny>,
     element_size: usize,
 ) -> PyResult<Vec<u64>> {
-    with_two_readonly_buffers(a, b, |a_slice, b_slice, can_detach| {
-        // Small batches stay attached; large batches detach the GIL. The raw
-        // slices remain valid because the Py_buffer guards outlive `f`.
-        let compute = || {
-            crate::bytes_pairwise_distances(a_slice, b_slice, element_size)
-                .map_err(PyValueError::new_err)
-        };
-        if can_detach && a_slice.len() >= ARRAY_GIL_RELEASE_THRESHOLD {
-            py.detach(compute)
-        } else {
-            compute()
-        }
+    with_byte_pair(py, a, b, ARRAY_GIL_RELEASE_THRESHOLD, |a, b| {
+        crate::bytes_pairwise_distances(a, b, element_size)
     })
 }
 
@@ -967,26 +753,24 @@ fn hamming_distances_bytes_packed<'py>(
     b: &Bound<'_, PyAny>,
     element_size: usize,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let distances = with_two_readonly_buffers(a, b, |a_slice, b_slice, can_detach| {
-        let compute = || {
-            crate::bytes_pairwise_distances(a_slice, b_slice, element_size)
-                .map_err(PyValueError::new_err)
-        };
-        if can_detach && a_slice.len() >= ARRAY_GIL_RELEASE_THRESHOLD {
-            py.detach(compute)
-        } else {
-            compute()
-        }
-    })?;
-    let byte_len = distances
-        .len()
-        .checked_mul(8)
-        .ok_or_else(|| PyValueError::new_err("distance buffer size overflows platform usize"))?;
-    PyBytes::new_with(py, byte_len, |dst| {
-        for (chunk, d) in dst.chunks_exact_mut(8).zip(&distances) {
-            chunk.copy_from_slice(&d.to_le_bytes());
-        }
-        Ok(())
+    with_two_readonly_buffers(a, b, |a, b, can_detach| {
+        let count = crate::batch::pair_count(a, b, element_size).map_err(PyValueError::new_err)?;
+        let byte_len = count
+            .checked_mul(8)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| {
+                PyValueError::new_err("distance buffer size overflows platform usize")
+            })?;
+        PyBytes::new_with(py, byte_len, |dst| {
+            // The newly allocated bytes object isn't visible to Python yet.
+            let mut compute = || crate::bytes_pairwise_distances_into(a, b, element_size, dst);
+            let written = if can_detach && a.len() >= ARRAY_GIL_RELEASE_THRESHOLD {
+                py.detach(compute)
+            } else {
+                compute()
+            };
+            written.map(|_| ()).map_err(PyValueError::new_err)
+        })
     })
 }
 
@@ -1029,25 +813,6 @@ fn hamming_distances_bytes_into(
                 "output buffer must not overlap input buffers",
             ));
         }
-        if element_size == 0 {
-            return Err(PyValueError::new_err("`element_size` must be >0"));
-        }
-        if a_slice.len() != b_slice.len() {
-            return Err(PyValueError::new_err("bytes are NOT the same length"));
-        }
-        if a_slice.len() % element_size != 0 {
-            return Err(PyValueError::new_err(
-                "length must be a multiple of `element_size`",
-            ));
-        }
-        let count = a_slice.len() / element_size;
-        let expected = count
-            .checked_mul(8)
-            .ok_or_else(|| PyValueError::new_err("output capacity overflows"))?;
-        if out_len != expected {
-            return Err(PyValueError::new_err("`out` must be exactly count*8 bytes"));
-        }
-
         // Writable buffer exports are not exclusive. Keep the GIL attached
         // while constructing and using the mutable Rust slice.
         let out_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr_addr as *mut u8, out_len) };
@@ -1080,10 +845,9 @@ where
         catalog,
         queries,
         |catalog_slice, queries_slice, can_detach| {
-            // Detach when total work (catalog * queries scan) is non-trivial.
-            // catalog.len() is a proxy since queries usually << catalog.
             let compute_call = || compute(catalog_slice, queries_slice, query_width, max_dist);
-            let total_work = catalog_slice.len().saturating_mul(queries_slice.len());
+            let count = queries_slice.len().checked_div(query_width).unwrap_or(0);
+            let total_work = catalog_slice.len().saturating_mul(count);
             let result = if can_detach && total_work >= 4 * ARRAY_GIL_RELEASE_THRESHOLD {
                 py.detach(compute_call)
             } else {
@@ -1193,18 +957,13 @@ fn check_bytes_arrays_all_within_dist_packed<'py>(
     if max_dist < 0 {
         return Err(PyValueError::new_err("`max_dist` must be >=0"));
     }
-    let (dists, idxs) =
-        with_two_readonly_buffers(array_of_elems, elem_to_compare, |big, small, can_detach| {
-            let compute = || {
-                crate::bytes_array_all_within_dist_packed(big, small, max_dist)
-                    .map_err(PyValueError::new_err)
-            };
-            if can_detach && big.len() >= ARRAY_GIL_RELEASE_THRESHOLD {
-                py.detach(compute)
-            } else {
-                compute()
-            }
-        })?;
+    let (dists, idxs) = with_byte_pair(
+        py,
+        array_of_elems,
+        elem_to_compare,
+        ARRAY_GIL_RELEASE_THRESHOLD,
+        |big, small| crate::bytes_array_all_within_dist_packed(big, small, max_dist),
+    )?;
     let d_byte_len = dists
         .len()
         .checked_mul(2)
@@ -1287,27 +1046,8 @@ fn check_bytes_arrays_all_within_dist_into(
                     ));
                 }
             }
-            let width = small.len();
-            if width == 0 {
-                return Err(PyValueError::new_err("`elem_to_compare` size must be >0"));
-            }
-            if big.len() % width != 0 {
-                return Err(PyValueError::new_err(
-                    "`array_of_elems` size must be multiplier of `elem_to_compare`",
-                ));
-            }
-            let num_records = big.len() / width;
-            let max_bits = (width as u64).saturating_mul(8);
-            if max_bits > u16::MAX as u64 {
-                return Err(PyValueError::new_err(
-                    "element width too large for u16 packed distances",
-                ));
-            }
-            if num_records > u32::MAX as usize {
-                return Err(PyValueError::new_err(
-                    "catalog record count exceeds u32::MAX",
-                ));
-            }
+            let num_records =
+                crate::batch::compact_count(big, small).map_err(PyValueError::new_err)?;
             // Worst-case capacity check up front so partial writes are never
             // observable.
             let required_distances = num_records.checked_mul(2).ok_or_else(|| {
@@ -1327,23 +1067,23 @@ fn check_bytes_arrays_all_within_dist_into(
                 ));
             }
 
-            let matches = crate::bytes_array_all_within_dist(big, small, max_dist)
-                .map_err(PyValueError::new_err)?;
-            // Writable buffer exports are not exclusive. Keep the GIL attached
-            // while serializing into the caller's Python-owned buffers.
-            for (k, (distance, index)) in matches.iter().enumerate() {
+            let mut k = 0;
+            crate::batch::compact_matches(big, small, max_dist, |distance, index| {
+                // The GIL stays held, outputs are disjoint and each has room
+                // for one unaligned write per record.
                 unsafe {
                     std::ptr::write_unaligned(
                         (d_ptr_addr as *mut u8).add(k * 2) as *mut u16,
-                        (*distance as u16).to_le(),
+                        distance.to_le(),
                     );
                     std::ptr::write_unaligned(
                         (i_ptr_addr as *mut u8).add(k * 4) as *mut u32,
-                        (*index as u32).to_le(),
+                        index.to_le(),
                     );
                 }
-            }
-            Ok(matches.len())
+                k += 1;
+            });
+            Ok(k)
         },
     )
 }
@@ -1411,7 +1151,7 @@ fn hexhamming(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Replace the hot PyO3 trampolines with raw FASTCALL|KEYWORDS functions.
     // PyO3 still owns module creation and the rest of the API surface.
-    #[cfg(not(any(PyPy, GraalPy, RustPython)))]
+    #[cfg(not(any(PyPy, GraalPy, RustPython, Py_GIL_DISABLED)))]
     if unsafe { crate::raw_python::register_all(m.as_ptr()) } < 0 {
         return Err(PyErr::fetch(m.py()));
     }
@@ -1419,7 +1159,7 @@ fn hexhamming(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Auto-detect best algorithm on module load
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512bitalg") {
+        if crate::has_avx512_bitalg() {
             CURRENT_ALGO.store(ALGO_AVX512, Ordering::Relaxed);
         } else if is_x86_feature_detected!("avx2") {
             CURRENT_ALGO.store(ALGO_AVX2, Ordering::Relaxed);

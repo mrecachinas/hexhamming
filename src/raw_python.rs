@@ -21,11 +21,10 @@
 //! `ml_flags = METH_FASTCALL | METH_KEYWORDS`, matching PyO3's keyword-capable
 //! surface without its argument-extraction trampoline.
 
-use crate::hex::hex_char_to_nibble;
 use crate::{
     bytes_array_all_within_dist, bytes_array_best_within_dist, bytes_array_first_within_dist,
     hamming_distance_bytes_dispatch, hamming_distance_string_dispatch,
-    hamming_distance_string_dispatch_with_max, LOOKUP,
+    hamming_distance_string_dispatch_with_max,
 };
 
 use std::os::raw::{c_char, c_int};
@@ -123,32 +122,39 @@ unsafe fn set_type_err_fmt(format: &[u8], args: &[*const c_char]) -> *mut ffi::P
 unsafe fn missing_args(
     fn_name: &'static [u8],
     names: &[&'static [u8]],
-    first: usize,
+    args: &[*mut ffi::PyObject],
 ) -> *mut ffi::PyObject {
-    let remaining = names.len() - first;
-    match remaining {
+    let mut missing = [b"".as_slice(); 3];
+    let mut count = 0;
+    for (&name, value) in names.iter().zip(args) {
+        if value.is_null() {
+            missing[count] = name;
+            count += 1;
+        }
+    }
+    match count {
         1 => set_type_err_fmt(
             b"%s() missing 1 required positional argument: '%s'\0",
             &[
                 fn_name.as_ptr() as *const c_char,
-                names[first].as_ptr() as *const c_char,
+                missing[0].as_ptr() as *const c_char,
             ],
         ),
         2 => set_type_err_fmt(
             b"%s() missing 2 required positional arguments: '%s' and '%s'\0",
             &[
                 fn_name.as_ptr() as *const c_char,
-                names[first].as_ptr() as *const c_char,
-                names[first + 1].as_ptr() as *const c_char,
+                missing[0].as_ptr() as *const c_char,
+                missing[1].as_ptr() as *const c_char,
             ],
         ),
         3 => set_type_err_fmt(
             b"%s() missing 3 required positional arguments: '%s', '%s', and '%s'\0",
             &[
                 fn_name.as_ptr() as *const c_char,
-                names[first].as_ptr() as *const c_char,
-                names[first + 1].as_ptr() as *const c_char,
-                names[first + 2].as_ptr() as *const c_char,
+                missing[0].as_ptr() as *const c_char,
+                missing[1].as_ptr() as *const c_char,
+                missing[2].as_ptr() as *const c_char,
             ],
         ),
         _ => set_type_err(b"missing required positional argument\0"),
@@ -278,11 +284,9 @@ unsafe fn parse_fastcall_keywords(
         }
         out[index] = *args.add(nargs as usize + k);
     }
-    for (i, value) in out.iter().enumerate() {
-        if value.is_null() {
-            missing_args(fn_name, names, i);
-            return false;
-        }
+    if out.iter().any(|value| value.is_null()) {
+        missing_args(fn_name, names, out);
+        return false;
     }
     true
 }
@@ -321,11 +325,11 @@ unsafe fn set_not_str_type_err_for(o: *mut ffi::PyObject) -> *mut ffi::PyObject 
 /// on a non-int already raises with that fragment, so we just propagate.
 #[inline(always)]
 unsafe fn pylong_as_i64_or_err(o: *mut ffi::PyObject) -> Result<i64, ()> {
-    let v = ffi::PyLong_AsLong(o);
+    let v = ffi::PyLong_AsLongLong(o);
     if v == -1 && !ffi::PyErr_Occurred().is_null() {
         return Err(());
     }
-    Ok(v as i64)
+    Ok(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -490,21 +494,11 @@ impl BufView {
         }
         self.acquired = true;
 
-        // itemsize must be 1; if format is provided and it's not "B"/"b"/"c",
-        // reject to match the existing wrapper's behavior for numpy uint32.
-        if self.raw.itemsize != 1 {
+        if !crate::python::is_byte_buffer(&self.raw, false) {
             set_value_err(b"error occurred while parsing arguments\0");
             return Err(());
         }
-        if !self.raw.format.is_null() {
-            // Match PyO3's `u8` buffer extractor: unsigned byte/char only.
-            let c0 = *self.raw.format;
-            if c0 != b'B' as c_char && c0 != b'c' as c_char {
-                set_value_err(b"error occurred while parsing arguments\0");
-                return Err(());
-            }
-        }
-        if self.raw.len < 0 {
+        if self.raw.len < 0 || (self.raw.buf.is_null() && self.raw.len != 0) {
             set_value_err(b"invalid buffer view\0");
             return Err(());
         }
@@ -528,27 +522,21 @@ impl Drop for BufView {
     }
 }
 
-/// Resolve `o` to a byte slice: fast path for exact `bytes`, buffer-protocol
-/// otherwise. Also returns whether a buffer view was actually acquired (so
-/// the caller can decide whether GIL detachment is safe).
-///
-/// Returns `Err(())` on error (Python exception already set).
+/// Acquire both exports before borrowing either: a second exporter can run
+/// Python code. Only exact bytes are safe to read while detached.
 #[inline(always)]
-unsafe fn bytes_or_buffer<'a>(
-    o: *mut ffi::PyObject,
-    view: &'a mut BufView,
-) -> Result<(&'a [u8], bool), ()> {
-    if let Some(s) = bytes_fast(o) {
-        // Lifetime tricks: extend the 'static borrow to 'a; the underlying
-        // PyBytes object lives at least until this call returns because the
-        // caller holds a borrow (via the fastcall args array).
-        return Ok((std::mem::transmute::<&[u8], &'a [u8]>(s), false));
+unsafe fn read_pair(
+    args: *const *mut ffi::PyObject,
+    views: &mut [BufView; 2],
+) -> Result<(&[u8], &[u8], bool), ()> {
+    let a = *args;
+    let b = *args.add(1);
+    if let (Some(a), Some(b)) = (bytes_fast(a), bytes_fast(b)) {
+        return Ok((a, b, true));
     }
-    view.acquire_readonly(o)?;
-    Ok((
-        std::mem::transmute::<&[u8], &'a [u8]>(view.as_slice()),
-        true,
-    ))
+    views[0].acquire_readonly(a)?;
+    views[1].acquire_readonly(b)?;
+    Ok((views[0].as_slice(), views[1].as_slice(), false))
 }
 
 // ---------------------------------------------------------------------------
@@ -662,15 +650,8 @@ unsafe extern "C" fn raw_hamming_distance_bytes(
     if nargs != 2 {
         return wrong_nargs(nargs, 2);
     }
-    // Exact-bytes fast path.
-    let obj_a = *args;
-    let obj_b = *args.add(1);
-    let mut va = BufView::new();
-    let mut vb = BufView::new();
-    let Ok((a, _)) = bytes_or_buffer(obj_a, &mut va) else {
-        return ptr::null_mut();
-    };
-    let Ok((b, _)) = bytes_or_buffer(obj_b, &mut vb) else {
+    let mut views = [BufView::new(), BufView::new()];
+    let Ok((a, b, can_detach)) = read_pair(args, &mut views) else {
         return ptr::null_mut();
     };
     if a.len() != b.len() {
@@ -680,7 +661,7 @@ unsafe extern "C" fn raw_hamming_distance_bytes(
         return ffi::PyLong_FromLong(0);
     }
     let compute = || hamming_distance_bytes_dispatch(a, b, -1);
-    let d = if a.len() >= BYTES_GIL_RELEASE_THRESHOLD {
+    let d = if can_detach && a.len() >= BYTES_GIL_RELEASE_THRESHOLD {
         detach(compute)
     } else {
         compute()
@@ -718,63 +699,16 @@ macro_rules! define_check_hex_impl {
             if a.len() != b.len() {
                 return set_value_err(b"strings are NOT the same length\0");
             }
-            if a == b {
-                return py_bool(true);
+            let compute = || hamming_distance_string_dispatch_with_max(a, b, max_u);
+            let result = if a.len() < STRING_GIL_RELEASE_THRESHOLD {
+                compute()
+            } else {
+                detach(compute)
+            };
+            match result {
+                Ok(d) => py_bool(d != u64::MAX),
+                Err(msg) => set_value_err_str(msg),
             }
-            if max_u >= (a.len() as u64) * 4 {
-                return py_bool(true);
-            }
-            if a.len() >= 64 {
-                let r = if a.len() < STRING_GIL_RELEASE_THRESHOLD {
-                    hamming_distance_string_dispatch_with_max(a, b, max_u)
-                } else {
-                    detach(|| hamming_distance_string_dispatch_with_max(a, b, max_u))
-                };
-                return match r {
-                    Ok(d) => py_bool(d != u64::MAX),
-                    Err(msg) => set_value_err_str(msg),
-                };
-            }
-            // Scalar path with early termination (mirrors python.rs verbatim).
-            let len = a.len();
-            let mut result: u64 = 0;
-            let mut i = 0;
-            while i + 4 <= len {
-                let val1_0 = hex_char_to_nibble(*a.get_unchecked(i));
-                let val2_0 = hex_char_to_nibble(*b.get_unchecked(i));
-                let val1_1 = hex_char_to_nibble(*a.get_unchecked(i + 1));
-                let val2_1 = hex_char_to_nibble(*b.get_unchecked(i + 1));
-                let val1_2 = hex_char_to_nibble(*a.get_unchecked(i + 2));
-                let val2_2 = hex_char_to_nibble(*b.get_unchecked(i + 2));
-                let val1_3 = hex_char_to_nibble(*a.get_unchecked(i + 3));
-                let val2_3 = hex_char_to_nibble(*b.get_unchecked(i + 3));
-                let invalid =
-                    (val1_0 | val2_0 | val1_1 | val2_1 | val1_2 | val2_2 | val1_3 | val2_3) & 0xF0;
-                if invalid != 0 {
-                    return set_value_err(b"hex string contains invalid char\0");
-                }
-                result += *LOOKUP.get_unchecked((val1_0 ^ val2_0) as usize) as u64
-                    + *LOOKUP.get_unchecked((val1_1 ^ val2_1) as usize) as u64
-                    + *LOOKUP.get_unchecked((val1_2 ^ val2_2) as usize) as u64
-                    + *LOOKUP.get_unchecked((val1_3 ^ val2_3) as usize) as u64;
-                if result > max_u {
-                    return py_bool(false);
-                }
-                i += 4;
-            }
-            while i < len {
-                let val1 = hex_char_to_nibble(*a.get_unchecked(i));
-                let val2 = hex_char_to_nibble(*b.get_unchecked(i));
-                if (val1 | val2) & 0xF0 != 0 {
-                    return set_value_err(b"hex string contains invalid char\0");
-                }
-                result += *LOOKUP.get_unchecked((val1 ^ val2) as usize) as u64;
-                if result > max_u {
-                    return py_bool(false);
-                }
-                i += 1;
-            }
-            py_bool(true)
         }
     };
 }
@@ -796,12 +730,8 @@ unsafe extern "C" fn raw_check_bytes_within_dist(
     let Ok(max_dist) = pylong_as_i64_or_err(*args.add(2)) else {
         return ptr::null_mut();
     };
-    let mut va = BufView::new();
-    let mut vb = BufView::new();
-    let Ok((a, _)) = bytes_or_buffer(*args, &mut va) else {
-        return ptr::null_mut();
-    };
-    let Ok((b, _)) = bytes_or_buffer(*args.add(1), &mut vb) else {
+    let mut views = [BufView::new(), BufView::new()];
+    let Ok((a, b, can_detach)) = read_pair(args, &mut views) else {
         return ptr::null_mut();
     };
     if a.is_empty() || b.is_empty() {
@@ -814,7 +744,7 @@ unsafe extern "C" fn raw_check_bytes_within_dist(
         return set_value_err(b"array sizes need to be the same\0");
     }
     let compute = || hamming_distance_bytes_dispatch(a, b, max_dist);
-    let d = if a.len() >= BYTES_GIL_RELEASE_THRESHOLD {
+    let d = if can_detach && a.len() >= BYTES_GIL_RELEASE_THRESHOLD {
         detach(compute)
     } else {
         compute()
@@ -858,12 +788,8 @@ unsafe extern "C" fn raw_check_bytes_arrays_first_within_dist(
     let Ok(max_dist) = pylong_as_i64_or_err(*args.add(2)) else {
         return ptr::null_mut();
     };
-    let mut vb = BufView::new();
-    let mut vs = BufView::new();
-    let Ok((big, _)) = bytes_or_buffer(*args, &mut vb) else {
-        return ptr::null_mut();
-    };
-    let Ok((small, _)) = bytes_or_buffer(*args.add(1), &mut vs) else {
+    let mut views = [BufView::new(), BufView::new()];
+    let Ok((big, small, can_detach)) = read_pair(args, &mut views) else {
         return ptr::null_mut();
     };
     if let Err(errptr) = validate_array_inputs(big, small, max_dist) {
@@ -876,7 +802,7 @@ unsafe extern "C" fn raw_check_bytes_arrays_first_within_dist(
             .map(|i| i as i64)
             .unwrap_or(-1)
     };
-    let r = if big.len() < ARRAY_GIL_RELEASE_THRESHOLD {
+    let r = if !can_detach || big.len() < ARRAY_GIL_RELEASE_THRESHOLD {
         compute()
     } else {
         detach(compute)
@@ -903,12 +829,8 @@ unsafe extern "C" fn raw_check_bytes_arrays_best_within_dist(
     let Ok(max_dist) = pylong_as_i64_or_err(*args.add(2)) else {
         return ptr::null_mut();
     };
-    let mut vb = BufView::new();
-    let mut vs = BufView::new();
-    let Ok((big, _)) = bytes_or_buffer(*args, &mut vb) else {
-        return ptr::null_mut();
-    };
-    let Ok((small, _)) = bytes_or_buffer(*args.add(1), &mut vs) else {
+    let mut views = [BufView::new(), BufView::new()];
+    let Ok((big, small, can_detach)) = read_pair(args, &mut views) else {
         return ptr::null_mut();
     };
     if let Err(errptr) = validate_array_inputs(big, small, max_dist) {
@@ -921,7 +843,7 @@ unsafe extern "C" fn raw_check_bytes_arrays_best_within_dist(
             .map(|(d, i)| (d as i64, i as i64))
             .unwrap_or((-1, -1))
     };
-    let (d, i) = if big.len() < ARRAY_GIL_RELEASE_THRESHOLD {
+    let (d, i) = if !can_detach || big.len() < ARRAY_GIL_RELEASE_THRESHOLD {
         compute()
     } else {
         detach(compute)
@@ -958,19 +880,15 @@ unsafe extern "C" fn raw_check_bytes_arrays_all_within_dist(
     let Ok(max_dist) = pylong_as_i64_or_err(*args.add(2)) else {
         return ptr::null_mut();
     };
-    let mut vb = BufView::new();
-    let mut vs = BufView::new();
-    let Ok((big, _)) = bytes_or_buffer(*args, &mut vb) else {
-        return ptr::null_mut();
-    };
-    let Ok((small, _)) = bytes_or_buffer(*args.add(1), &mut vs) else {
+    let mut views = [BufView::new(), BufView::new()];
+    let Ok((big, small, can_detach)) = read_pair(args, &mut views) else {
         return ptr::null_mut();
     };
     if let Err(errptr) = validate_array_inputs(big, small, max_dist) {
         return errptr;
     }
     let compute = || bytes_array_all_within_dist(big, small, max_dist).unwrap_or_default();
-    let matches = if big.len() < ARRAY_GIL_RELEASE_THRESHOLD {
+    let matches = if !can_detach || big.len() < ARRAY_GIL_RELEASE_THRESHOLD {
         compute()
     } else {
         detach(compute)
@@ -1031,16 +949,17 @@ unsafe extern "C" fn raw_hamming_distances_bytes(
     if element_size == 0 {
         return set_value_err(b"`element_size` must be >0\0");
     }
-    let mut va = BufView::new();
-    let mut vb = BufView::new();
-    let Ok((a, a_view)) = bytes_or_buffer(*args, &mut va) else {
+    let mut views = [BufView::new(), BufView::new()];
+    let Ok((a, b, can_detach)) = read_pair(args, &mut views) else {
         return ptr::null_mut();
     };
-    let Ok((b, b_view)) = bytes_or_buffer(*args.add(1), &mut vb) else {
+    let Ok(element_size) = usize::try_from(element_size) else {
+        ffi::PyErr_SetString(
+            ffi::PyExc_OverflowError,
+            c"element_size exceeds usize".as_ptr(),
+        );
         return ptr::null_mut();
     };
-    let element_size = element_size as usize;
-    let can_detach = !(a_view || b_view);
     let compute = || crate::bytes_pairwise_distances(a, b, element_size);
     let r = if a.len() < ARRAY_GIL_RELEASE_THRESHOLD || !can_detach {
         compute()
@@ -1268,7 +1187,7 @@ pub(crate) unsafe fn register_all(module_obj: *mut ffi::PyObject) -> c_int {
     add!(
         "check_hexstrings_within_dist",
         kw_check_hexstrings_within_dist,
-        b"check_hexstrings_within_dist($module, a, b, max_dist)\n--\n\nCheck if two hex strings are within a specified Hamming distance.\n\nFor `len >= 64` uses the SIMD path (full distance then compare).\nFor shorter strings uses scalar with early termination.\0"
+        b"check_hexstrings_within_dist($module, a, b, max_dist)\n--\n\nCheck if two hex strings are within a specified Hamming distance.\nBoth strings are validated in full.\0"
     );
     add!(
         "check_bytes_within_dist",

@@ -2,11 +2,14 @@ import random
 
 import pytest
 from hexhamming import (
+    Catalog,
     check_bytes_arrays_all_within_dist,
+    check_bytes_arrays_all_within_dist_packed,
     check_bytes_arrays_best_within_dist,
     check_bytes_arrays_first_within_dist,
     hamming_distance_bytes,
     hamming_distance_string,
+    hamming_distances_bytes_packed,
 )
 
 
@@ -120,3 +123,22 @@ def fixed_width_array_case(width, scenario):
 def test_fixed_width_array_scan_matrix_bench(benchmark, width, scenario, operation):
     big, needle, max_dist = fixed_width_array_case(width, scenario)
     benchmark(operation, big, needle, max_dist)
+
+
+@pytest.mark.benchmark(group="indexed_catalog")
+@pytest.mark.parametrize("shared", [0, 8, 32], ids=["random", "prefix", "identical"])
+def test_indexed_distribution_bench(benchmark, shared):
+    rng = random.Random(34)
+    data = b"".join(bytes(shared) + rng.randbytes(32 - shared) for _ in range(100_000))
+    catalog = Catalog(data, 32, index=True)
+    benchmark(catalog.best_within, bytes(32), 0)
+
+
+@pytest.mark.benchmark(group="compact_output")
+@pytest.mark.parametrize("pairwise", [True, False], ids=["pairwise", "dense"])
+def test_compact_output_bench(benchmark, pairwise):
+    data = bytes(16 * 100_000)
+    if pairwise:
+        benchmark(hamming_distances_bytes_packed, data, data, 16)
+    else:
+        benchmark(check_bytes_arrays_all_within_dist_packed, data, bytes(16), 0)

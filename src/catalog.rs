@@ -22,9 +22,14 @@ use crate::{
     select_bytes_kernel_for_width, BytesKernel,
 };
 use std::mem::size_of;
+use std::ops::ControlFlow::{self, Break, Continue};
 
 const MAX_M: usize = 64;
 const MAX_SUB_BITS: usize = 22;
+const MAX_INDEX_BYTES: usize = 256 << 20;
+// Allow roughly one random candidate check per three ns of linear scan
+// time. The probe cost alone cannot predict highly skewed buckets.
+const VERIFY_NS: f64 = 3.0;
 /// Largest per-substring probe radius `enumerate_neighbors` supports.
 const MAX_PROBE_RADIUS: usize = 4;
 
@@ -82,7 +87,7 @@ impl MihParams {
         }
         let log2n = ((n as f64).max(2.0)).log2().ceil() as usize;
         let target = (log2n + 2).clamp(4, MAX_SUB_BITS);
-        let m = bits.div_ceil(target).clamp(1, MAX_M);
+        let m = bits.div_ceil(target);
         Self::with_m(bits, m)
     }
 
@@ -102,6 +107,16 @@ impl MihParams {
             off += w as u16;
         }
         Some(Self { m, s_bits, s_off })
+    }
+
+    fn table_bytes(&self, n: usize) -> Option<usize> {
+        let bytes = self.s_bits[..self.m].iter().try_fold(0usize, |total, &s| {
+            let entries = n.checked_add((1usize << s) + 1)?;
+            total.checked_add(entries.checked_mul(size_of::<u32>())?)
+        })?;
+        // Include the temporary placement cursors of the largest table.
+        let scratch = ((1usize << self.s_bits[0]) + 1) * size_of::<u32>();
+        (bytes.checked_add(scratch)? <= MAX_INDEX_BYTES).then_some(bytes)
     }
 }
 
@@ -169,6 +184,14 @@ impl BucketTable {
 struct MihIndex {
     params: MihParams,
     tables: Vec<BucketTable>,
+    costs: [f64; MAX_PROBE_RADIUS + 1],
+    candidate_budget: usize,
+    bytes: usize,
+}
+
+enum Stop {
+    Optimal,
+    Scan,
 }
 
 impl MihIndex {
@@ -178,6 +201,19 @@ impl MihIndex {
             return None;
         }
         let params = MihParams::plan(width.checked_mul(8)?, n)?;
+        let bytes = params.table_bytes(n)?;
+        let widths = &params.s_bits[..params.m];
+        let miss_share = (bytes as f64 / PROBE_MISS_SATURATION_BYTES).min(1.0);
+        let probe_ns = PROBE_BASE_NS + PROBE_CACHE_MISS_NS * miss_share;
+        let scan_ns = linear_scan_ns(n, width);
+        if QUERY_OVERHEAD_NS + params.m as f64 * probe_ns >= scan_ns {
+            return None;
+        }
+        let costs = std::array::from_fn(|t| {
+            let probes: f64 = widths.iter().map(|&s| ball_size(s.into(), t as u32)).sum();
+            QUERY_OVERHEAD_NS + probes * probe_ns
+        });
+        let candidate_budget = (scan_ns / VERIFY_NS) as usize;
         let mut tables = Vec::with_capacity(params.m);
         for j in 0..params.m {
             tables.push(BucketTable::build(
@@ -187,19 +223,18 @@ impl MihIndex {
                 params.s_off[j],
             ));
         }
-        Some(Self { params, tables })
+        Some(Self {
+            params,
+            tables,
+            costs,
+            candidate_budget,
+            bytes,
+        })
     }
 
     /// Estimated cost of one query probing every table at radius `t`.
     fn query_ns(&self, t: u32) -> f64 {
-        let probes: f64 = self
-            .tables
-            .iter()
-            .map(|table| ball_size(u32::from(table.s_bits), t))
-            .sum();
-        let miss_share =
-            (self.memory_overhead_bytes() as f64 / PROBE_MISS_SATURATION_BYTES).min(1.0);
-        QUERY_OVERHEAD_NS + probes * (PROBE_BASE_NS + PROBE_CACHE_MISS_NS * miss_share)
+        self.costs[t as usize]
     }
 
     /// Probe radius to use for `max_dist`, or `None` when a linear scan of the
@@ -210,59 +245,61 @@ impl MihIndex {
         if max_dist < 0 {
             return None;
         }
-        let t = max_dist as usize / self.params.m;
-        if t > MAX_PROBE_RADIUS {
+        let t = max_dist as u64 / self.params.m as u64;
+        if t > MAX_PROBE_RADIUS as u64 {
             return None;
         }
         let t = t as u32;
         (self.query_ns(t) < linear_scan_ns(n, width)).then_some(t)
     }
 
-    #[inline]
-    fn memory_overhead_bytes(&self) -> usize {
-        self.tables
-            .iter()
-            .map(|table| (table.offsets.len() + table.records.len()) * size_of::<u32>())
-            .sum()
-    }
-
-    #[inline]
-    fn extract_query_subs(&self, query: &[u8]) -> [u32; MAX_M] {
-        let mut subs = [0u32; MAX_M];
-        for (j, table) in self.tables.iter().enumerate() {
-            subs[j] = extract_substring(query, table.bit_off as usize, table.s_bits as usize);
-        }
-        subs
-    }
-
     /// Calls `f` with every record that shares a substring within `t` bits
     /// of the query's. By pigeonhole this includes every record within
     /// `(t + 1) * m - 1` bits, in no particular order and possibly repeated.
     #[inline]
-    fn for_each_candidate<F: FnMut(u32)>(&self, query: &[u8], t: u32, mut f: F) {
-        let subs = self.extract_query_subs(query);
-        for (j, table) in self.tables.iter().enumerate() {
-            enumerate_neighbors(subs[j], u32::from(table.s_bits), t, |key| {
-                for &record_id in table.bucket(key) {
-                    f(record_id);
+    fn for_each_candidate<F: FnMut(u32) -> ControlFlow<Stop>>(
+        &self,
+        query: &[u8],
+        t: u32,
+        mut f: F,
+    ) -> ControlFlow<Stop> {
+        let mut remaining = self.candidate_budget;
+        for table in &self.tables {
+            let sub = extract_substring(query, table.bit_off as usize, table.s_bits as usize);
+            enumerate_neighbors(sub, u32::from(table.s_bits), t, |key| {
+                // Correlated substrings can make one bucket as big as the catalog.
+                let bucket = table.bucket(key);
+                if bucket.len() > remaining {
+                    return Break(Stop::Scan);
                 }
-            });
+                remaining -= bucket.len();
+                for &record_id in bucket {
+                    f(record_id)?;
+                }
+                Continue(())
+            })?;
         }
+        Continue(())
     }
 }
 
 #[inline]
-fn enumerate_neighbors<F: FnMut(u32)>(key: u32, width: u32, radius: u32, mut f: F) {
-    f(key);
+fn enumerate_neighbors<F: FnMut(u32) -> ControlFlow<Stop>>(
+    key: u32,
+    width: u32,
+    radius: u32,
+    mut f: F,
+) -> ControlFlow<Stop> {
+    f(key)?;
     if radius >= 1 {
         for i in 0..width {
-            f(key ^ (1u32 << i));
+            f(key ^ (1u32 << i))?;
         }
     }
     if radius >= 2 {
         for i in 0..width {
             for j in (i + 1)..width {
-                f(key ^ (1u32 << i) ^ (1u32 << j));
+                f(key ^ (1u32 << i) ^ (1u32 << j))?;
             }
         }
     }
@@ -270,7 +307,7 @@ fn enumerate_neighbors<F: FnMut(u32)>(key: u32, width: u32, radius: u32, mut f: 
         for i in 0..width {
             for j in (i + 1)..width {
                 for k in (j + 1)..width {
-                    f(key ^ (1u32 << i) ^ (1u32 << j) ^ (1u32 << k));
+                    f(key ^ (1u32 << i) ^ (1u32 << j) ^ (1u32 << k))?;
                 }
             }
         }
@@ -280,12 +317,13 @@ fn enumerate_neighbors<F: FnMut(u32)>(key: u32, width: u32, radius: u32, mut f: 
             for j in (i + 1)..width {
                 for k in (j + 1)..width {
                     for l in (k + 1)..width {
-                        f(key ^ (1u32 << i) ^ (1u32 << j) ^ (1u32 << k) ^ (1u32 << l));
+                        f(key ^ (1u32 << i) ^ (1u32 << j) ^ (1u32 << k) ^ (1u32 << l))?;
                     }
                 }
             }
         }
     }
+    Continue(())
 }
 
 /// Owned fixed-width byte catalog with an optional MIH index.
@@ -299,22 +337,36 @@ impl Catalog {
     /// Copy `records` into a reusable fixed-width catalog without an index.
     pub fn new(records: &[u8], width: usize) -> Result<Catalog, &'static str> {
         validate_records(records, width)?;
-        Ok(Catalog {
-            records: records.to_vec(),
-            width,
-            index: None,
-        })
+        Ok(Self::from_owned(records.to_vec(), width, false))
     }
 
     /// Copy `records` and build an MIH index when the planner can bound memory.
     pub fn with_index(records: &[u8], width: usize) -> Result<Catalog, &'static str> {
         validate_records(records, width)?;
-        let index = MihIndex::build(records, width);
-        Ok(Catalog {
-            records: records.to_vec(),
+        Ok(Self::from_owned(records.to_vec(), width, true))
+    }
+
+    fn from_owned(records: Vec<u8>, width: usize, indexed: bool) -> Self {
+        let index = if indexed {
+            MihIndex::build(&records, width)
+        } else {
+            None
+        };
+        Self {
+            records,
             width,
             index,
-        })
+        }
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn try_from_owned(
+        records: Vec<u8>,
+        width: usize,
+        indexed: bool,
+    ) -> Result<Self, &'static str> {
+        validate_records(&records, width)?;
+        Ok(Self::from_owned(records, width, indexed))
     }
 
     #[inline]
@@ -345,10 +397,7 @@ impl Catalog {
     /// Bytes used by MIH CSR tables, excluding the owned record bytes.
     #[inline]
     pub fn index_memory_overhead_bytes(&self) -> usize {
-        self.index
-            .as_ref()
-            .map(MihIndex::memory_overhead_bytes)
-            .unwrap_or(0)
+        self.index.as_ref().map(|index| index.bytes).unwrap_or(0)
     }
 
     pub fn first_within(&self, query: &[u8], max_dist: i64) -> Result<Option<usize>, &'static str> {
@@ -389,17 +438,19 @@ impl Catalog {
         max_dist: i64,
     ) -> Result<Vec<Option<usize>>, &'static str> {
         self.validate_queries(queries)?;
-        if self.index_for_radius(max_dist).is_none() {
+        let Some((index, t)) = self.index_for_radius(max_dist) else {
             return bytes_array_first_many_within_dist(
                 &self.records,
                 queries,
                 self.width,
                 max_dist,
             );
-        }
-        self.map_indexed_queries(queries, max_dist, |query| {
-            self.first_within(query, max_dist)
-        })
+        };
+        Ok(
+            self.map_indexed_queries(queries, index.query_ns(t), |query| {
+                self.indexed_first(index, query, max_dist, t)
+            }),
+        )
     }
 
     pub fn best_many_within(
@@ -408,10 +459,14 @@ impl Catalog {
         max_dist: i64,
     ) -> Result<Vec<Option<(u64, usize)>>, &'static str> {
         self.validate_queries(queries)?;
-        if self.index_for_radius(max_dist).is_none() {
+        let Some((index, t)) = self.index_for_radius(max_dist) else {
             return bytes_array_best_many_within_dist(&self.records, queries, self.width, max_dist);
-        }
-        self.map_indexed_queries(queries, max_dist, |query| self.best_within(query, max_dist))
+        };
+        Ok(
+            self.map_indexed_queries(queries, index.query_ns(t), |query| {
+                self.indexed_best(index, query, max_dist, t)
+            }),
+        )
     }
 
     pub fn all_many_within(
@@ -420,27 +475,26 @@ impl Catalog {
         max_dist: i64,
     ) -> Result<Vec<Vec<(u64, usize)>>, &'static str> {
         self.validate_queries(queries)?;
-        if self.index_for_radius(max_dist).is_none() {
+        let Some((index, t)) = self.index_for_radius(max_dist) else {
             return bytes_array_all_many_within_dist(&self.records, queries, self.width, max_dist);
-        }
-        self.map_indexed_queries(queries, max_dist, |query| self.all_within(query, max_dist))
+        };
+        Ok(
+            self.map_indexed_queries(queries, index.query_ns(t), |query| {
+                self.indexed_all(index, query, max_dist, t)
+            }),
+        )
     }
 
     /// Run `f` for every query in order, spreading queries across threads when
     /// their estimated total cost matches a linear scan worth splitting.
-    fn map_indexed_queries<R, F>(
-        &self,
-        queries: &[u8],
-        max_dist: i64,
-        f: F,
-    ) -> Result<Vec<R>, &'static str>
+    fn map_indexed_queries<R, F>(&self, queries: &[u8], query_ns: f64, f: F) -> Vec<R>
     where
         R: Send,
-        F: Fn(&[u8]) -> Result<R, &'static str> + Sync,
+        F: Fn(&[u8]) -> R + Sync,
     {
         let count = queries.len() / self.width;
         let query = |q: usize| &queries[q * self.width..(q + 1) * self.width];
-        let bytes_equivalent = (self.estimated_query_ns(max_dist) / SCAN_NS_PER_BYTE) as usize;
+        let bytes_equivalent = (query_ns / SCAN_NS_PER_BYTE) as usize;
         let threshold = crate::api::parallel_threshold(true);
         let Some(plan) = par::plan_items(count, bytes_equivalent, threshold) else {
             return (0..count).map(|q| f(query(q))).collect();
@@ -454,8 +508,8 @@ impl Catalog {
         .collect()
     }
 
-    /// Estimated nanoseconds for one query at `max_dist` with the strategy the
-    /// catalog will choose (index or linear scan).
+    /// Estimated nanoseconds for one query at `max_dist`, before inspecting
+    /// the query's buckets for skew.
     pub fn estimated_query_ns(&self, max_dist: i64) -> f64 {
         match self.index_for_radius(max_dist) {
             Some((index, t)) => index.query_ns(t),
@@ -505,14 +559,21 @@ impl Catalog {
     ) -> Option<usize> {
         let kernel = select_bytes_kernel_for_width(self.width);
         let mut first: Option<u32> = None;
-        index.for_each_candidate(query, probe_radius, |record_id| {
+        let outcome = index.for_each_candidate(query, probe_radius, |record_id| {
             if first.is_some_and(|found| record_id >= found) {
-                return;
+                return Continue(());
             }
             if kernel(self.record(record_id), query, max_dist) != u64::MAX {
                 first = Some(record_id);
+                if record_id == 0 {
+                    return Break(Stop::Optimal);
+                }
             }
+            Continue(())
         });
+        if matches!(outcome, Break(Stop::Scan)) {
+            return crate::api::Scan::new(query, max_dist).first_parallel(&self.records);
+        }
         first.map(|record_id| record_id as usize)
     }
 
@@ -526,12 +587,15 @@ impl Catalog {
     ) -> Option<(u64, usize)> {
         let kernel = select_bytes_kernel_for_width(self.width);
         let mut best: Option<(u64, u32)> = None;
-        index.for_each_candidate(query, probe_radius, |record_id| {
+        let outcome = index.for_each_candidate(query, probe_radius, |record_id| {
+            if best.is_some_and(|(d, id)| d == 0 && id <= record_id) {
+                return Continue(());
+            }
             // Admit ties so a lower index at the same distance can win.
             let limit = best.map_or(max_dist, |(distance, _)| distance as i64);
             let distance = kernel(self.record(record_id), query, limit);
             if distance == u64::MAX {
-                return;
+                return Continue(());
             }
             let better = match best {
                 None => true,
@@ -541,8 +605,15 @@ impl Catalog {
             };
             if better {
                 best = Some((distance, record_id));
+                if distance == 0 && record_id == 0 {
+                    return Break(Stop::Optimal);
+                }
             }
+            Continue(())
         });
+        if matches!(outcome, Break(Stop::Scan)) {
+            return crate::api::Scan::new(query, max_dist).best_parallel(&self.records);
+        }
         best.map(|(distance, record_id)| (distance, record_id as usize))
     }
 
@@ -555,16 +626,22 @@ impl Catalog {
         probe_radius: u32,
     ) -> Vec<(u64, usize)> {
         let kernel: BytesKernel = select_bytes_kernel_for_width(self.width);
-        let mut matches = Vec::new();
-        index.for_each_candidate(query, probe_radius, |record_id| {
-            let distance = kernel(self.record(record_id), query, max_dist);
-            if distance != u64::MAX {
-                matches.push((distance, record_id as usize));
-            }
+        let mut ids = Vec::new();
+        let outcome = index.for_each_candidate(query, probe_radius, |record_id| {
+            ids.push(record_id);
+            Continue(())
         });
-        matches.sort_unstable_by_key(|&(_, record_id)| record_id);
-        matches.dedup_by_key(|&mut (_, record_id)| record_id);
-        matches
+        if matches!(outcome, Break(Stop::Scan)) {
+            return crate::api::Scan::new(query, max_dist).all_parallel(&self.records);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .filter_map(|id| {
+                let d = kernel(self.record(id), query, max_dist);
+                (d != u64::MAX).then_some((d, id as usize))
+            })
+            .collect()
     }
 }
 
@@ -616,7 +693,8 @@ mod tests {
     // and repeated candidates occur.
     #[test]
     fn indexed_paths_match_linear_at_every_probe_radius() {
-        for &(width, count) in &[(2usize, 300usize), (3, 257), (8, 400), (16, 300), (32, 200)] {
+        for width in [2usize, 3, 8, 16, 32] {
+            let count = 1024;
             let mut records = make_records(width, count, 0x5EED ^ width as u64);
             let query = records[7 * width..8 * width].to_vec();
             for (k, target) in [3usize, 40, 41, 150, count - 1].into_iter().enumerate() {
@@ -624,8 +702,13 @@ mod tests {
                 flip_bits(&mut near, k, 0xB17 + k as u64);
                 records[target * width..(target + 1) * width].copy_from_slice(&near);
             }
-            let cat = Catalog::with_index(&records, width).unwrap();
-            let index = cat.index.as_ref().expect("indexable width");
+            let mut cat = Catalog::with_index(&records, width).unwrap();
+            // Exercise even expensive neighborhoods without the scan fallback.
+            cat.index
+                .as_mut()
+                .expect("indexable width")
+                .candidate_budget = usize::MAX;
+            let index = cat.index.as_ref().unwrap();
             let m = index.params.m;
             for t in 0..=super::MAX_PROBE_RADIUS as u32 {
                 for max_dist in [t as i64 * m as i64, (t as i64 + 1) * m as i64 - 1] {
@@ -651,6 +734,16 @@ mod tests {
     }
 
     #[test]
+    fn index_budget_includes_all_tables_before_allocation() {
+        let n = 1_000_000;
+        let narrow = super::MihParams::plan(256, n).unwrap();
+        assert!(narrow.table_bytes(n).is_some());
+        let wide = super::MihParams::plan(1024, n).unwrap();
+        assert!(wide.table_bytes(n).is_none());
+        assert!(wide.table_bytes(usize::MAX).is_none());
+    }
+
+    #[test]
     fn catalog_validation_and_accessors() {
         assert!(Catalog::new(b"abc", 0).is_err());
         assert!(Catalog::new(b"abc", 2).is_err());
@@ -660,6 +753,43 @@ mod tests {
         assert_eq!(cat.width(), 2);
         assert_eq!(cat.records(), b"abcd");
         assert!(!cat.has_index());
+        for width in [8, 136, 176] {
+            let record = vec![0; width];
+            let cat = Catalog::with_index(&record, width).unwrap();
+            assert!(!cat.has_index());
+            assert_eq!(cat.index_memory_overhead_bytes(), 0);
+            assert_eq!(cat.best_within(&record, 0).unwrap(), Some((0, 0)));
+        }
+    }
+
+    #[test]
+    fn crowded_buckets_abandon_partial_results() {
+        let width = 32;
+        let query = vec![0; width];
+        let mut records = make_records(width, 4096, 194);
+        // A selective first substring, then a constant suffix. The index
+        // finds matches before hitting the candidate budget.
+        for record in records.chunks_exact_mut(width) {
+            record[8..].fill(0);
+        }
+        for i in [7, 49, 4095] {
+            records[i * width..(i + 1) * width].fill(0);
+        }
+        let cat = Catalog::with_index(&records, width).unwrap();
+        let (index, t) = cat.index_for_radius(0).unwrap();
+        let mut visits = 0;
+        let result = index.for_each_candidate(&query, t, |_| {
+            visits += 1;
+            super::Continue(())
+        });
+        assert!(matches!(result, super::Break(super::Stop::Scan)));
+        assert!(visits > 0 && visits < cat.len());
+        assert_eq!(cat.first_within(&query, 0).unwrap(), Some(7));
+        assert_eq!(cat.best_within(&query, 0).unwrap(), Some((0, 7)));
+        assert_eq!(
+            cat.all_within(&query, 0).unwrap(),
+            [(0, 7), (0, 49), (0, 4095)]
+        );
     }
 
     #[test]
