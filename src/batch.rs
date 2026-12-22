@@ -11,9 +11,12 @@
 //! * `set_algo` still controls the backend at call time; resolution happens
 //!   once per batch call.
 
-use crate::api::{Kernel, Scan};
+use crate::api::{merge_best, parallel_threshold, Kernel, Scan, MIN_PAR_THRESHOLD_BYTES};
 use crate::par;
 use crate::select_bytes_kernel_for_width;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 pub(crate) fn pair_count(a: &[u8], b: &[u8], element_size: usize) -> Result<usize, &'static str> {
     if element_size == 0 {
@@ -41,28 +44,18 @@ pub fn bytes_pairwise_distances(
     element_size: usize,
 ) -> Result<Vec<u64>, &'static str> {
     let count = pair_count(a, b, element_size)?;
-    if count == 0 {
-        return Ok(Vec::new());
+    let mut out = Vec::with_capacity(count);
+    let slots = out.spare_capacity_mut()[..count].as_mut_ptr();
+    // SAFETY: a slot has the size of a `u64` and no more alignment, and all are
+    // initialized before the length is set.
+    unsafe {
+        write_distances(a, b, element_size, slots_at(slots.cast(), count));
+        out.set_len(count);
     }
-    #[cfg(target_arch = "aarch64")]
-    if neon_pairwise_enabled(element_size) {
-        return Ok(crate::neon_block::pairwise_distances(a, b, element_size));
+    if cfg!(target_endian = "big") {
+        out.iter_mut().for_each(|d| *d = u64::from_le(*d));
     }
-    #[cfg(target_arch = "x86_64")]
-    if x86_pairwise_avx2_enabled() && matches!(element_size, 8 | 16 | 32 | 64) {
-        let mut out = vec![0u64; count];
-        // x86_64 is little-endian, so each u64's little-endian byte image is
-        // its native representation and the kernel can write in place.
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), count * 8) };
-        write_pairwise_avx2(a, b, element_size, bytes);
-        return Ok(out);
-    }
-    let kernel = select_bytes_kernel_for_width(element_size);
-    Ok(a.chunks_exact(element_size)
-        .zip(b.chunks_exact(element_size))
-        .map(|(a_chunk, b_chunk)| kernel(a_chunk, b_chunk, -1))
-        .collect())
+    Ok(out)
 }
 
 /// Compute Hamming distances and write them as little-endian `u64` values into
@@ -85,55 +78,84 @@ pub fn bytes_pairwise_distances_into(
     if out.len() != expected {
         return Err("`out` must be exactly count*8 bytes");
     }
-    if count == 0 {
-        return Ok(0);
-    }
-    #[cfg(target_arch = "aarch64")]
-    if neon_pairwise_enabled(element_size) {
-        crate::neon_block::pairwise_distances_into(a, b, element_size, out);
-        return Ok(count);
-    }
-    #[cfg(target_arch = "x86_64")]
-    if x86_pairwise_avx2_enabled() && matches!(element_size, 8 | 16 | 32 | 64) {
-        write_pairwise_avx2(a, b, element_size, out);
-        return Ok(count);
-    }
-    let kernel = select_bytes_kernel_for_width(element_size);
-    for ((a_chunk, b_chunk), out_chunk) in a
-        .chunks_exact(element_size)
-        .zip(b.chunks_exact(element_size))
-        .zip(out.chunks_exact_mut(8))
-    {
-        out_chunk.copy_from_slice(&kernel(a_chunk, b_chunk, -1).to_le_bytes());
-    }
+    // SAFETY: only ever written to, with initialized bytes.
+    write_distances(a, b, element_size, unsafe {
+        slots_at(out.as_mut_ptr(), count)
+    });
     Ok(count)
 }
 
-/// Fixed-width NEON pairwise kernels replace the per-record kernel call for
-/// common widths when the active algorithm would use NEON anyway.
-#[cfg(target_arch = "aarch64")]
+/// Where a distance goes, as a little-endian `u64`.
+pub(crate) type Slot = MaybeUninit<[u8; 8]>;
+
+/// The memory at `p` as `count` slots.
+///
+/// SAFETY: it is valid for writes of `8 * count` bytes for `'a`, and nothing
+/// else uses it.
+pub(crate) unsafe fn slots_at<'a>(p: *mut u8, count: usize) -> &'a mut [Slot] {
+    std::slice::from_raw_parts_mut(p.cast(), count)
+}
+
+/// Write the distance of each pair of records, across threads if there are
+/// many. Initializes all of `out`, which has a slot for each.
+pub(crate) fn write_distances(a: &[u8], b: &[u8], width: usize, out: &mut [Slot]) {
+    assert!(a.len() == b.len() && a.len() == out.len() * width);
+    if a.len() < MIN_PAR_THRESHOLD_BYTES {
+        return write_distances_serial(a, b, width, out);
+    }
+    let threshold = parallel_threshold(width, -1, has_pairwise_kernel(width));
+    let Some(plan) = par::plan(out.len(), width, threshold) else {
+        return write_distances_serial(a, b, width, out);
+    };
+    let parts: Vec<_> = a
+        .chunks(plan.records_per_chunk * width)
+        .zip(b.chunks(plan.records_per_chunk * width))
+        .zip(out.chunks_mut(plan.records_per_chunk).map(Mutex::new))
+        .collect();
+    par::map_chunks(parts.len(), |chunk| {
+        let ((a, b), out) = &parts[chunk];
+        // Each chunk is taken once, so this never waits.
+        write_distances_serial(a, b, width, &mut out.lock().unwrap());
+    });
+}
+
+fn write_distances_serial(a: &[u8], b: &[u8], width: usize, out: &mut [Slot]) {
+    if has_pairwise_kernel(width) {
+        #[cfg(target_arch = "aarch64")]
+        return crate::neon_block::pairwise_distances_into(a, b, width, out);
+        #[cfg(target_arch = "x86_64")]
+        return write_pairwise_avx2(a, b, width, out);
+    }
+    let kernel = select_bytes_kernel_for_width(width);
+    let pairs = a.chunks_exact(width).zip(b.chunks_exact(width));
+    for ((a, b), slot) in pairs.zip(out) {
+        slot.write(kernel(a, b, -1).to_le_bytes());
+    }
+}
+
+/// Whether the selected algorithm has a kernel for pairs of records of `width`
+/// bytes that beats a call per pair.
 #[inline]
-fn neon_pairwise_enabled(element_size: usize) -> bool {
-    use crate::{ALGO_NATIVE, ALGO_NEON};
-    let algo = crate::current_algo();
-    (algo == ALGO_NATIVE || algo == ALGO_NEON)
-        && crate::neon_block::has_pairwise_kernel(element_size)
+fn has_pairwise_kernel(width: usize) -> bool {
+    match crate::current_algo() {
+        #[cfg(target_arch = "aarch64")]
+        crate::ALGO_NATIVE | crate::ALGO_NEON => crate::neon_block::has_pairwise_kernel(width),
+        #[cfg(target_arch = "x86_64")]
+        crate::ALGO_NATIVE | crate::ALGO_AVX2 | crate::ALGO_AVX512 => {
+            matches!(width, 8 | 16 | 32 | 64)
+                && is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("popcnt")
+        }
+        _ => {
+            let _ = width;
+            false
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn x86_pairwise_avx2_enabled() -> bool {
-    let algo = crate::current_algo();
-    matches!(
-        algo,
-        crate::ALGO_NATIVE | crate::ALGO_AVX2 | crate::ALGO_AVX512
-    ) && is_x86_feature_detected!("avx2")
-        && is_x86_feature_detected!("popcnt")
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn write_pairwise_avx2(a: &[u8], b: &[u8], element_size: usize, out: &mut [u8]) {
+fn write_pairwise_avx2(a: &[u8], b: &[u8], element_size: usize, out: &mut [Slot]) {
     unsafe {
         match element_size {
             8 => crate::x86_block::pairwise_avx2_fixed::<8>(a, b, out),
@@ -164,97 +186,188 @@ fn resolve_multi_scan<'a>(
     Ok((queries.len() / query_width, Kernel::for_width(query_width)))
 }
 
-/// Share of the parallel threshold that a batch of early-exit scans reads
-/// serially before judging, from the queries answered so far, whether the
-/// rest is worth spreading across threads. See [`map_queries_with`].
-const EARLY_EXIT_PREFIX_SHARE: usize = 32;
+/// One of the three scans, as [`map_queries`] runs it for each query.
+trait Op {
+    type Found: Send;
+    /// Whether scans can stop before the end of the catalog.
+    const STOPS_EARLY: bool;
 
-/// Records a scan read before it stopped early, or `None` if it read every
-/// record it was given.
-type StoppedEarly<R> = fn(&R) -> Option<usize>;
+    fn serial(scan: &Scan<'_>, records: &[u8]) -> Self::Found;
+    fn parallel(scan: &Scan<'_>, records: &[u8]) -> Self::Found;
 
-/// `first` stops at its match.
-fn first_stopped(found: &Option<usize>) -> Option<usize> {
-    found.map(|index| index + 1)
+    /// Records a scan read before it stopped early, or `None` if it read every
+    /// record it was given.
+    fn stopped(found: &Self::Found) -> Option<usize>;
+
+    /// Scan one tile of a catalog. `lead` is shared by all tiles, for skipping
+    /// what others already beat. It starts as `u64::MAX`.
+    fn tile(scan: Scan<'_>, records: &[u8], tile: u32, lead: &AtomicU64) -> Self::Found;
+
+    /// Add what the next tile found, whose first record has index `base`.
+    fn append(found: &mut Self::Found, next: Self::Found, base: usize);
 }
 
-/// `best` stops at an exact match.
-fn best_stopped(best: &Option<(u64, usize)>) -> Option<usize> {
-    match *best {
-        Some((0, index)) => Some(index + 1),
-        _ => None,
+struct First;
+struct Best;
+struct All;
+
+impl Op for First {
+    type Found = Option<usize>;
+    const STOPS_EARLY: bool = true;
+
+    fn serial(scan: &Scan<'_>, records: &[u8]) -> Self::Found {
+        scan.first(records)
+    }
+
+    fn parallel(scan: &Scan<'_>, records: &[u8]) -> Self::Found {
+        scan.first_parallel(records)
+    }
+
+    fn stopped(found: &Self::Found) -> Option<usize> {
+        found.map(|index| index + 1)
+    }
+
+    /// `lead` is the first tile known to have a match.
+    fn tile(scan: Scan<'_>, records: &[u8], tile: u32, lead: &AtomicU64) -> Self::Found {
+        if lead.load(Ordering::Relaxed) < u64::from(tile) {
+            return None;
+        }
+        let found = scan.first(records)?;
+        lead.fetch_min(u64::from(tile), Ordering::Relaxed);
+        Some(found)
+    }
+
+    fn append(found: &mut Self::Found, next: Self::Found, base: usize) {
+        if found.is_none() {
+            *found = next.map(|index| base + index);
+        }
+    }
+}
+
+impl Op for Best {
+    type Found = Option<(u64, usize)>;
+    const STOPS_EARLY: bool = true;
+
+    fn serial(scan: &Scan<'_>, records: &[u8]) -> Self::Found {
+        scan.best(records)
+    }
+
+    fn parallel(scan: &Scan<'_>, records: &[u8]) -> Self::Found {
+        scan.best_parallel(records)
+    }
+
+    /// `best` stops at an exact match.
+    fn stopped(best: &Self::Found) -> Option<usize> {
+        match *best {
+            Some((0, index)) => Some(index + 1),
+            _ => None,
+        }
+    }
+
+    /// `lead` is the least distance found so far, then the first tile with it.
+    fn tile(scan: Scan<'_>, records: &[u8], tile: u32, lead: &AtomicU64) -> Self::Found {
+        let scan = match lead.load(Ordering::Relaxed) {
+            u64::MAX => scan,
+            lead => {
+                // Ties go to the lower index.
+                let beaten = u64::from(lead as u32 <= tile);
+                scan.within((lead >> 32).checked_sub(beaten)? as i64)
+            }
+        };
+        let found = scan.best(records)?;
+        lead.fetch_min(found.0 << 32 | u64::from(tile), Ordering::Relaxed);
+        Some(found)
+    }
+
+    fn append(found: &mut Self::Found, next: Self::Found, base: usize) {
+        *found = merge_best(
+            *found,
+            next.map(|(distance, index)| (distance, base + index)),
+        );
+    }
+}
+
+impl Op for All {
+    type Found = Vec<(u64, usize)>;
+    const STOPS_EARLY: bool = false;
+
+    fn serial(scan: &Scan<'_>, records: &[u8]) -> Self::Found {
+        scan.all(records)
+    }
+
+    fn parallel(scan: &Scan<'_>, records: &[u8]) -> Self::Found {
+        scan.all_parallel(records)
+    }
+
+    fn stopped(_: &Self::Found) -> Option<usize> {
+        None
+    }
+
+    fn tile(scan: Scan<'_>, records: &[u8], _: u32, _: &AtomicU64) -> Self::Found {
+        scan.all(records)
+    }
+
+    fn append(found: &mut Self::Found, next: Self::Found, base: usize) {
+        found.extend(next.into_iter().map(|(d, index)| (d, base + index)));
+    }
+}
+
+/// How [`map_queries`] divides its work, in bytes.
+#[derive(Clone, Copy, Debug)]
+struct Tuning {
+    /// Least to read in all for spreading queries across threads.
+    threshold: usize,
+    /// Read serially before that, by scans that can stop early.
+    budget: usize,
+    /// Smallest catalog to go through tile by tile.
+    tiled_from: usize,
+    /// Size of a tile.
+    tile: usize,
+}
+
+impl Tuning {
+    fn new(width: usize, max_dist: i64, has_scanner: bool) -> Self {
+        let threshold = parallel_threshold(width, max_dist, has_scanner);
+        Self {
+            threshold,
+            budget: threshold / 32,
+            // Measured on an Apple M1 Max, whose cores share 12 MiB of cache:
+            // tiles make no difference at 4 MiB, are too few for a couple of
+            // queries at 8 MiB, and 1.4-5x faster from 16 MiB.
+            tiled_from: 16 << 20,
+            tile: 256 << 10,
+        }
     }
 }
 
 /// Run one scan per query against `catalog`, in query order.
 ///
-/// Large batches spread whole queries across threads, each scanned serially,
-/// which parallelizes better than splitting every catalog scan. With fewer
-/// queries than threads over a catalog big enough to split on its own, each
-/// query's scan is parallelized instead. `stopped` marks scans that can stop
-/// early, whose batches first run a serial prefix.
-fn map_queries<R, S, P>(
-    catalog: &[u8],
-    queries: &[u8],
-    query_width: usize,
-    max_dist: i64,
-    stopped: Option<StoppedEarly<R>>,
-    serial: S,
-    parallel: P,
-) -> Result<Vec<R>, &'static str>
-where
-    R: Send,
-    S: Fn(&Scan<'_>, &[u8]) -> R + Sync,
-    P: Fn(&Scan<'_>, &[u8]) -> R,
-{
-    map_queries_with(
-        catalog,
-        queries,
-        query_width,
-        max_dist,
-        None,
-        stopped,
-        serial,
-        parallel,
-    )
-}
-
-/// `map_queries` with an explicit minimum total work, in bytes scanned, for
-/// spreading queries across threads, and an explicit serial prefix: a budget
-/// in bytes read, and how a scan's result shows it stopped early.
+/// A catalog too large for the caches is read once for many queries instead of
+/// once for each: threads take a tile at a time and scan it for every query.
+/// Otherwise, large batches spread whole queries across threads, each scanned
+/// serially, which parallelizes better than splitting every catalog scan. With
+/// fewer queries than threads over a catalog big enough to split on its own,
+/// each query's scan is parallelized instead.
 ///
 /// The threshold is checked against full scans, but `first` (and `best`, on
 /// an exact match) can stop far short of one, so a batch that clears it may
-/// still be cheap. The prefix answers queries serially, each within what is
+/// still be cheap. Those answer queries serially first, each within what is
 /// left of the budget, until the budget is spent or a query needs more; that
-/// query and the rest are then planned as usual. Past the budget it carries
+/// query and the rest are then planned as usual. Past the budget they carry
 /// on while the batch, extrapolated from the queries answered so far, would
-/// stay below the threshold, but never reads more than the threshold in all.
+/// stay below the threshold, but never read more than the threshold in all.
 /// A batch that turns out cheap never wakes the pool; one that doesn't
 /// spends at most the budget serially (the threshold if its cheap queries
 /// come first), including the window of the query that is scanned again.
-#[allow(clippy::too_many_arguments)]
-fn map_queries_with<R, S, P>(
+fn map_queries<O: Op>(
     catalog: &[u8],
     queries: &[u8],
     query_width: usize,
     max_dist: i64,
-    tuning: Option<(usize, usize)>,
-    stopped: Option<StoppedEarly<R>>,
-    serial: S,
-    parallel: P,
-) -> Result<Vec<R>, &'static str>
-where
-    R: Send,
-    S: Fn(&Scan<'_>, &[u8]) -> R + Sync,
-    P: Fn(&Scan<'_>, &[u8]) -> R,
-{
+    tuning: Option<Tuning>,
+) -> Result<Vec<O::Found>, &'static str> {
     let (query_count, kernel) = resolve_multi_scan(catalog, queries, query_width)?;
-    let (threshold, budget) = tuning.unwrap_or_else(|| {
-        let threshold = crate::api::parallel_threshold(query_width, max_dist, kernel.is_scanner());
-        (threshold, threshold / EARLY_EXIT_PREFIX_SHARE)
-    });
-    let prefix = stopped.map(|stop| (budget, stop));
+    let tuning = tuning.unwrap_or_else(|| Tuning::new(query_width, max_dist, kernel.is_scanner()));
     let scan = |q: usize| {
         Scan::with_kernel(
             &queries[q * query_width..(q + 1) * query_width],
@@ -262,68 +375,107 @@ where
             kernel,
         )
     };
+    let threshold = tuning.threshold;
     let each_query_splits = catalog.len() >= threshold;
-    if each_query_splits && query_count < par::threads() {
+    let tiled = catalog.len() >= tuning.tiled_from && query_width <= tuning.tile && query_count > 1;
+    if each_query_splits && query_count < par::threads() && !tiled {
         return Ok((0..query_count)
-            .map(|q| parallel(&scan(q), catalog))
+            .map(|q| O::parallel(&scan(q), catalog))
             .collect());
     }
-    let mut results = match prefix {
-        Some(prefix) => serial_prefix(
-            catalog,
-            queries,
-            query_width,
-            max_dist,
-            kernel,
-            prefix,
-            threshold,
-            &serial,
-        ),
-        None => Vec::with_capacity(query_count),
+    let mut results = if O::STOPS_EARLY {
+        serial_prefix::<O>(catalog, queries, query_width, max_dist, kernel, tuning)
+    } else {
+        Vec::with_capacity(query_count)
     };
     let done = results.len();
     let rest = query_count - done;
+    if tiled && rest > 1 {
+        map_tiles::<O>(
+            catalog,
+            query_width,
+            tuning.tile,
+            done..query_count,
+            &scan,
+            &mut results,
+        );
+        return Ok(results);
+    }
     match par::plan_items(rest, catalog.len(), threshold) {
         Some(plan) => {
             let per_chunk = par::map_chunks(plan.chunks, |chunk| {
                 let (start, end) = plan.range(chunk, rest);
                 (done + start..done + end)
-                    .map(|q| serial(&scan(q), catalog))
-                    .collect::<Vec<R>>()
+                    .map(|q| O::serial(&scan(q), catalog))
+                    .collect::<Vec<_>>()
             });
             results.extend(per_chunk.into_iter().flatten());
         }
         None if each_query_splits => {
-            results.extend((done..query_count).map(|q| parallel(&scan(q), catalog)))
+            results.extend((done..query_count).map(|q| O::parallel(&scan(q), catalog)))
         }
-        None => results.extend((done..query_count).map(|q| serial(&scan(q), catalog))),
+        None => results.extend((done..query_count).map(|q| O::serial(&scan(q), catalog))),
     }
     Ok(results)
 }
 
-/// The serial prefix of [`map_queries_with`]: results for the queries it
-/// answers, from the first. Out of line, so its loop has the registers to
-/// itself and costs no more per query than a plain serial loop; the budget
-/// and threshold are counted in records for the same reason.
+/// The part of [`map_queries`] that goes through the catalog tile by tile.
+fn map_tiles<'q, O: Op>(
+    catalog: &[u8],
+    width: usize,
+    tile_bytes: usize,
+    queries: std::ops::Range<usize>,
+    scan: &(impl Fn(usize) -> Scan<'q> + Sync),
+    results: &mut Vec<O::Found>,
+) {
+    /// Bounds what all tiles find for all queries, before it is put together.
+    const MAX_FOUND: usize = 1 << 16;
+
+    let tile_records = (tile_bytes / width).max(1);
+    let tiles = catalog.len().div_ceil(tile_records * width);
+    let queries_at_once = (MAX_FOUND / tiles).clamp(16, 1024);
+    for start in queries.clone().step_by(queries_at_once) {
+        let queries = start..(start + queries_at_once).min(queries.end);
+        let leads: Vec<_> = queries.clone().map(|_| AtomicU64::new(u64::MAX)).collect();
+        let mut found = par::map_chunks(tiles, |tile| {
+            let start = tile * tile_records * width;
+            let records = &catalog[start..(start + tile_records * width).min(catalog.len())];
+            let queries = queries.clone().zip(&leads);
+            queries
+                .map(|(q, lead)| O::tile(scan(q), records, tile as u32, lead))
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .enumerate();
+        let Some((_, mut all)) = found.next() else {
+            return;
+        };
+        for (tile, found) in found {
+            for (all, found) in all.iter_mut().zip(found) {
+                O::append(all, found, tile * tile_records);
+            }
+        }
+        results.append(&mut all);
+    }
+}
+
+/// The serial prefix of [`map_queries`]: results for the queries it answers,
+/// from the first. Out of line, so its loop has the registers to itself and
+/// costs no more per query than a plain serial loop; the budget and threshold
+/// are counted in records for the same reason.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn serial_prefix<R, S>(
+fn serial_prefix<O: Op>(
     catalog: &[u8],
     queries: &[u8],
     query_width: usize,
     max_dist: i64,
     kernel: Kernel,
-    (budget, stopped): (usize, StoppedEarly<R>),
-    threshold: usize,
-    serial: &S,
-) -> Vec<R>
-where
-    S: Fn(&Scan<'_>, &[u8]) -> R,
-{
+    tuning: Tuning,
+) -> Vec<O::Found> {
     let query_count = queries.len() / query_width;
     let records = catalog.len() / query_width;
-    let budget = budget / query_width;
-    let limit = threshold / query_width;
+    let budget = tuning.budget / query_width;
+    let limit = tuning.threshold / query_width;
     let mut results = Vec::with_capacity(query_count);
     let mut read = 0usize;
     for query in queries.chunks_exact(query_width) {
@@ -337,8 +489,8 @@ where
         };
         let window = records.min(cap - read);
         let scan = Scan::with_kernel(query, max_dist, kernel);
-        let result = serial(&scan, &catalog[..window * query_width]);
-        read += match stopped(&result) {
+        let result = O::serial(&scan, &catalog[..window * query_width]);
+        read += match O::stopped(&result) {
             Some(stopped_after) => stopped_after,
             None if window == records => window,
             None => break,
@@ -357,15 +509,7 @@ pub fn bytes_array_first_many_within_dist(
     query_width: usize,
     max_dist: i64,
 ) -> Result<Vec<Option<usize>>, &'static str> {
-    map_queries(
-        catalog,
-        queries,
-        query_width,
-        max_dist,
-        Some(first_stopped),
-        |scan, catalog| scan.first(catalog),
-        |scan, catalog| scan.first_parallel(catalog),
-    )
+    map_queries::<First>(catalog, queries, query_width, max_dist, None)
 }
 
 /// Multi-query variant of [`bytes_array_best_within_dist`].
@@ -375,15 +519,7 @@ pub fn bytes_array_best_many_within_dist(
     query_width: usize,
     max_dist: i64,
 ) -> Result<Vec<Option<(u64, usize)>>, &'static str> {
-    map_queries(
-        catalog,
-        queries,
-        query_width,
-        max_dist,
-        Some(best_stopped),
-        |scan, catalog| scan.best(catalog),
-        |scan, catalog| scan.best_parallel(catalog),
-    )
+    map_queries::<Best>(catalog, queries, query_width, max_dist, None)
 }
 
 /// Multi-query variant of [`bytes_array_all_within_dist`].
@@ -393,15 +529,7 @@ pub fn bytes_array_all_many_within_dist(
     query_width: usize,
     max_dist: i64,
 ) -> Result<Vec<Vec<(u64, usize)>>, &'static str> {
-    map_queries(
-        catalog,
-        queries,
-        query_width,
-        max_dist,
-        None,
-        |scan, catalog| scan.all(catalog),
-        |scan, catalog| scan.all_parallel(catalog),
-    )
+    map_queries::<All>(catalog, queries, query_width, max_dist, None)
 }
 
 pub(crate) fn compact_count(records: &[u8], query: &[u8]) -> Result<usize, &'static str> {
@@ -469,10 +597,10 @@ pub(crate) fn compact_matches(
     let width = query.len();
     let backend = crate::api::block_backend(width);
     let all = max_dist < 0 || max_dist >= (width * 8) as i64;
-    if all || records.len() < crate::api::MIN_PAR_THRESHOLD_BYTES {
+    if all || records.len() < MIN_PAR_THRESHOLD_BYTES {
         return visit_matches(records, query, max_dist, backend, (0, 0), emit).1;
     }
-    let threshold = crate::api::parallel_threshold(width, max_dist, backend.is_some());
+    let threshold = parallel_threshold(width, max_dist, backend.is_some());
     if records.len() < threshold {
         return visit_matches(records, query, max_dist, backend, (0, 0), emit).1;
     }
@@ -619,92 +747,100 @@ mod tests {
             .sum()
     }
 
-    // Force the parallel-over-queries path on a small batch and compare with
-    // independent per-query scans; queries copied from the catalog make exact
-    // matches (and therefore early exits) common. Serial prefix budgets range
-    // from none, through windows that end before, inside or after the first
-    // match, to one covering the whole batch.
+    // Force every way of dividing a batch on a small one and compare with
+    // independent per-query scans. Queries copied from the catalog make exact
+    // matches (and therefore early exits) common, and repeated records make
+    // ties. Serial prefix budgets range from none, through windows that end
+    // before, inside or after the first match, to one covering the whole batch.
     #[test]
     fn many_query_split_matches_per_query_scans() {
         for &width in &[8usize, 16, 20] {
-            let catalog = make_records(width, 3000, 0xCA7 + width as u64);
+            let mut catalog = make_records(width, 3000, 0xCA7 + width as u64);
+            for (from, to) in [(1500usize, 2500usize), (1500, 1600), (20, 1000), (20, 2900)] {
+                catalog.copy_within(from * width..(from + 1) * width, to * width);
+            }
             let mut queries = make_records(width, 37, 0x9E7 + width as u64);
-            for (q, at) in [(0usize, 7usize), (5, 1500), (36, 2999)] {
+            for (q, at) in [(0usize, 7usize), (5, 1500), (9, 20), (36, 2999)] {
                 queries[q * width..(q + 1) * width]
                     .copy_from_slice(&catalog[at * width..(at + 1) * width]);
             }
+            queries[9 * width] ^= 1;
             let budgets = [
-                None,
-                Some(0),
-                Some(3 * width),
-                Some(700 * width + 5),
-                Some(catalog.len()),
-                Some(5 * catalog.len()),
-                Some(usize::MAX / 2),
+                0,
+                3 * width,
+                700 * width + 5,
+                catalog.len(),
+                5 * catalog.len(),
+                usize::MAX / 2,
             ];
             // A zero threshold stops the prefix at its budget; four catalogs let
             // it carry on while the batch projects below that.
             let thresholds = [0, 4 * catalog.len()];
-            for &max_dist in &[-1i64, 0, 4, width as i64 * 3, width as i64 * 8] {
-                for (threshold, budget) in thresholds
-                    .iter()
-                    .flat_map(|&t| budgets.iter().map(move |&b| (t, b)))
-                {
-                    let first = map_queries_with(
-                        &catalog,
-                        &queries,
-                        width,
-                        max_dist,
-                        Some((threshold, budget.unwrap_or(0))),
-                        budget.map(|_| first_stopped as StoppedEarly<_>),
-                        |s, c| s.first(c),
-                        |s, c| s.first_parallel(c),
-                    )
-                    .unwrap();
-                    let best = map_queries_with(
-                        &catalog,
-                        &queries,
-                        width,
-                        max_dist,
-                        Some((threshold, budget.unwrap_or(0))),
-                        budget.map(|_| best_stopped as StoppedEarly<_>),
-                        |s, c| s.best(c),
-                        |s, c| s.best_parallel(c),
-                    )
-                    .unwrap();
-                    let all = map_queries_with(
-                        &catalog,
-                        &queries,
-                        width,
-                        max_dist,
-                        Some((threshold, budget.unwrap_or(0))),
-                        budget.map(|_| (|_| None) as StoppedEarly<_>),
-                        |s, c| s.all(c),
-                        |s, c| s.all_parallel(c),
-                    )
-                    .unwrap();
-                    for (q, query) in queries.chunks_exact(width).enumerate() {
-                        let label = format!(
-                            "width={width} max_dist={max_dist} budget={budget:?} query={q}"
-                        );
-                        assert_eq!(
-                            first[q],
-                            crate::api::Scan::new(query, max_dist).first(&catalog),
-                            "first {label}"
-                        );
-                        assert_eq!(
-                            best[q],
-                            crate::api::Scan::new(query, max_dist).best(&catalog),
-                            "best {label}"
-                        );
-                        assert_eq!(
-                            all[q],
-                            crate::api::Scan::new(query, max_dist).all(&catalog),
-                            "all {label}"
-                        );
-                    }
+            let mut tunings: Vec<Tuning> = thresholds
+                .iter()
+                .flat_map(|&threshold| budgets.map(|budget| (threshold, budget)))
+                .map(|(threshold, budget)| Tuning {
+                    threshold,
+                    budget,
+                    tiled_from: usize::MAX,
+                    tile: 0,
+                })
+                .collect();
+            // Tiles of one record, of several, and of the whole catalog.
+            for tile in [width, 500 * width, catalog.len()] {
+                for budget in [0, 700 * width + 5] {
+                    tunings.push(Tuning {
+                        threshold: 0,
+                        budget,
+                        tiled_from: 0,
+                        tile,
+                    });
                 }
             }
+            for &max_dist in &[-1i64, 0, 4, width as i64 * 3, width as i64 * 8] {
+                let scans = || {
+                    let queries = queries.chunks_exact(width);
+                    queries.map(|query| Scan::new(query, max_dist))
+                };
+                let first: Vec<_> = scans().map(|scan| scan.first(&catalog)).collect();
+                let best: Vec<_> = scans().map(|scan| scan.best(&catalog)).collect();
+                let all: Vec<_> = scans().map(|scan| scan.all(&catalog)).collect();
+                for &tuning in &tunings {
+                    let args = (&catalog[..], &queries[..], width, max_dist, Some(tuning));
+                    let (c, q, w, k, t) = args;
+                    let label = format!("width={width} max_dist={max_dist} {tuning:?}");
+                    assert_eq!(
+                        map_queries::<First>(c, q, w, k, t).unwrap(),
+                        first,
+                        "first {label}"
+                    );
+                    assert_eq!(
+                        map_queries::<Best>(c, q, w, k, t).unwrap(),
+                        best,
+                        "best {label}"
+                    );
+                    assert_eq!(
+                        map_queries::<All>(c, q, w, k, t).unwrap(),
+                        all,
+                        "all {label}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pairwise_matches_oracle_when_split_across_threads() {
+        // With and without a kernel of their own.
+        for (width, count) in [(16usize, 40_000usize), (24, 5_000)] {
+            let a = make_records(width, count, 5);
+            let b = make_records(width, count, 6);
+            let want: Vec<u64> = a
+                .chunks_exact(width)
+                .zip(b.chunks_exact(width))
+                .map(|(a, b)| oracle_distance(a, b))
+                .collect();
+            assert!(bytes_pairwise_distances(&a, &b, width).unwrap() == want);
         }
     }
 

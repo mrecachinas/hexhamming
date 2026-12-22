@@ -135,6 +135,12 @@ impl<'a> Scan<'a> {
         self.query.len()
     }
 
+    /// The same scan with another limit.
+    #[inline]
+    pub(crate) fn within(self, max_dist: i64) -> Self {
+        Self { max_dist, ..self }
+    }
+
     /// Scan size, in bytes, from which splitting across threads pays off.
     #[inline]
     pub(crate) fn parallel_threshold(&self) -> usize {
@@ -236,10 +242,7 @@ impl<'a> Scan<'a> {
         let rest_scan = match head {
             Some((0, _)) => return head,
             // Later records must be strictly closer to win.
-            Some((distance, _)) => Scan {
-                max_dist: distance as i64 - 1,
-                ..*self
-            },
+            Some((distance, _)) => self.within(distance as i64 - 1),
             None => *self,
         };
         let rest = &records[prefix * width..];
@@ -431,8 +434,9 @@ pub fn bytes_array_best_within_dist(
     Ok(Scan::new(small_array, max_dist).best_parallel(big_array))
 }
 
+/// The closer of two matches, or of equally close ones the lower index.
 #[inline]
-fn merge_best(a: Option<(u64, usize)>, b: Option<(u64, usize)>) -> Option<(u64, usize)> {
+pub(crate) fn merge_best(a: Option<(u64, usize)>, b: Option<(u64, usize)>) -> Option<(u64, usize)> {
     match (a, b) {
         (None, x) | (x, None) => x,
         (Some(x), Some(y)) if x.0 < y.0 || (x.0 == y.0 && x.1 <= y.1) => Some(x),

@@ -17,6 +17,7 @@
 //! per 64 bytes on Intel.)
 
 use crate::api::{ArrayScanner, NEAR_LIMIT};
+use crate::batch::Slot;
 use crate::block::{self, load_partial, with_block, Block};
 use crate::ALGO_AVX512;
 use std::arch::x86_64::*;
@@ -848,30 +849,30 @@ pub(crate) unsafe fn pair_distance<const WIDTH: usize>(a: *const u8, b: *const u
     distance
 }
 
+/// Write the distance of each pair of records to its slot in `out`.
 #[target_feature(enable = "avx2", enable = "popcnt")]
-pub(crate) unsafe fn pairwise_avx2_fixed<const WIDTH: usize>(a: &[u8], b: &[u8], out: &mut [u8]) {
+pub(crate) unsafe fn pairwise_avx2_fixed<const WIDTH: usize>(a: &[u8], b: &[u8], out: &mut [Slot]) {
     let count = a.len() / WIDTH;
+    assert!(a.len() == b.len() && out.len() == count);
+    let (a, b, out) = (a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
     let mut index = 0usize;
     while index + 8 <= count {
         for lane in 0..8 {
-            let i = index + lane;
-            let d = pair_distance::<WIDTH>(a.as_ptr().add(i * WIDTH), b.as_ptr().add(i * WIDTH));
-            out.as_mut_ptr()
-                .add(i * 8)
-                .cast::<u64>()
-                .write_unaligned(d.to_le());
+            write_distance::<WIDTH>(a, b, out, index + lane);
         }
         index += 8;
     }
     while index < count {
-        let d =
-            pair_distance::<WIDTH>(a.as_ptr().add(index * WIDTH), b.as_ptr().add(index * WIDTH));
-        out.as_mut_ptr()
-            .add(index * 8)
-            .cast::<u64>()
-            .write_unaligned(d.to_le());
+        write_distance::<WIDTH>(a, b, out, index);
         index += 1;
     }
+}
+
+/// Write the distance of the records at index `i`.
+#[inline(always)]
+unsafe fn write_distance<const WIDTH: usize>(a: *const u8, b: *const u8, out: *mut Slot, i: usize) {
+    let distance = pair_distance::<WIDTH>(a.add(i * WIDTH), b.add(i * WIDTH));
+    out.add(i).write(Slot::new(distance.to_le_bytes()));
 }
 
 #[cfg(test)]
@@ -914,12 +915,12 @@ mod tests {
             for count in [0usize, 1, 7, 8, 9, 31] {
                 let a = pseudo_random(WIDTH * count, WIDTH as u64);
                 let b = pseudo_random(WIDTH * count, count as u64);
-                let mut out = vec![0u8; count * 8];
+                let mut out = vec![Slot::uninit(); count];
                 unsafe { pairwise_avx2_fixed::<WIDTH>(&a, &b, &mut out) };
-                for (i, got) in out.chunks_exact(8).enumerate() {
+                for (i, got) in out.iter().enumerate() {
                     let at = i * WIDTH..(i + 1) * WIDTH;
                     assert_eq!(
-                        u64::from_le_bytes(got.try_into().unwrap()),
+                        u64::from_le_bytes(unsafe { got.assume_init() }),
                         distance(&a[at.clone()], &b[at]),
                         "width={WIDTH} count={count} index={i}"
                     );

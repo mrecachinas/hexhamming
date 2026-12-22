@@ -62,10 +62,9 @@ def main():
         at = count * 3 // 4
         records[at * width : (at + 1) * width] = query
         catalogs[(width, count)] = (bytes(records), query)
-    # Large enough to run on the scan pool.
+    # Large enough to run on the scan pool, and in tiles for several queries.
     large = {
-        width: (rng.randbytes(width * (4 << 20) // width), rng.randbytes(width))
-        for width in (16, 64)
+        width: (rng.randbytes(8 << 20), rng.randbytes(width)) for width in (16, 64)
     }
     pair_a, pair_b = rng.randbytes(16 * 8192), rng.randbytes(16 * 8192)
     queries = rng.randbytes(16 * 64)
@@ -108,6 +107,12 @@ def main():
                 h.check_bytes_arrays_first_within_dist(records, query, 0)
                 h.check_bytes_arrays_best_within_dist(records, query, 3)
                 h.check_bytes_arrays_all_within_dist(records, query, 3)
+        for many in (
+            h.check_bytes_arrays_first_many_within_dist,
+            h.check_bytes_arrays_best_many_within_dist,
+            h.check_bytes_arrays_all_many_within_dist,
+        ):
+            many(large[16][0], queries[: 16 * 8], 16, 20)
         for _ in range(20):
             for width in (8, 16, 20, 32, 64):
                 a, b = pair_a[: width * 2048], pair_b[: width * 2048]
