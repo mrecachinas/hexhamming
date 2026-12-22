@@ -1,460 +1,531 @@
-//! Block-vectorized NEON catalog scanners and fixed-width pairwise kernels.
+//! Block-vectorized NEON catalog scanners, and kernels for pairs of byte arrays.
 //!
-//! The per-record scanners these replace reduced every record's popcount
-//! vector with `uaddlv` and moved the sum to a general register before
-//! comparing it; that serial reduction held ~94% of the scan's samples. Here a
-//! block of records is reduced with a `vpaddq` tree into one vector holding
-//! every record's distance, compared against the threshold once, and
-//! compressed into a scalar mask. Only blocks that contain a candidate leave
-//! the vector unit.
+//! Scanned one by one, records spend most of their time in reducing a popcount
+//! vector and moving the sum to a general register. Here a block of records is
+//! reduced with a `vpaddq` tree into one vector holding every record's
+//! distance, compared against the threshold once, and compressed into a scalar
+//! mask. Only blocks that contain a candidate leave the vector unit.
 //!
-//! Every block covers 256 bytes: 16 records of 8 or 16 bytes, 8 records of 32
-//! bytes, or 4 records of 64 bytes. Distances never exceed the lane type
-//! (`u8` up to 128, `u16` up to 256, `u32` up to 512), so the tree is exact.
+//! Records that do not fill whole vectors are read with one that reaches into
+//! the next record, or overlaps the vector before it, and has the extra lanes
+//! masked off. They cost about as much as the next multiple of 16 bytes.
+//!
+//! Lane types are wide enough for the largest possible distance at every step
+//! (`u8` sums up to 255, `u16` for records of up to 64 bytes), so all sums are
+//! exact.
 
+use crate::api::{ArrayScanner, NEAR_LIMIT};
+use crate::block::{self, load_partial, with_block, Block};
 use std::arch::aarch64::*;
-
-/// A fixed record width with a block reduction.
-trait BlockScanner {
-    /// Bytes per record.
-    const WIDTH: usize;
-    /// Records reduced per block.
-    const RECORDS: usize;
-    /// Largest possible distance for one record (`WIDTH * 8`).
-    const MAX_DIST: u64;
-    /// `mask` sets bit `lane << LANE_SHIFT` for every matching lane.
-    const LANE_SHIFT: u32;
-    /// `mask` when every lane matches.
-    const FULL: u64 = full_mask(Self::RECORDS, Self::LANE_SHIFT);
-    type Query: Copy;
-    type Totals: Copy;
-
-    unsafe fn load_query(query: *const u8) -> Self::Query;
-    /// Distances of the `RECORDS` records starting at `base`.
-    unsafe fn totals(base: *const u8, query: Self::Query) -> Self::Totals;
-    /// One bit per lane whose distance is at most `limit` (`limit <= MAX_DIST`).
-    unsafe fn mask(totals: Self::Totals, limit: u64) -> u64;
-    unsafe fn store(totals: Self::Totals, out: &mut [u32; 16]);
-    unsafe fn distance(record: *const u8, query: Self::Query) -> u64;
-}
-
-const fn full_mask(records: usize, lane_shift: u32) -> u64 {
-    let mut mask = 0;
-    let mut lane = 0;
-    while lane < records {
-        mask |= 1 << ((lane as u32) << lane_shift);
-        lane += 1;
-    }
-    mask
-}
-
-#[inline(always)]
-unsafe fn mask_u8(totals: uint8x16_t, limit: u64) -> u64 {
-    let hits = vcleq_u8(totals, vdupq_n_u8(limit as u8));
-    // Narrow each 0x00/0xFF lane to a nibble, then keep one bit per lane.
-    let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
-    vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles)) & 0x1111_1111_1111_1111
-}
-
-#[inline(always)]
-unsafe fn store_u8(totals: uint8x16_t, out: &mut [u32; 16]) {
-    let lo = vmovl_u8(vget_low_u8(totals));
-    let hi = vmovl_high_u8(totals);
-    vst1q_u32(out.as_mut_ptr(), vmovl_u16(vget_low_u16(lo)));
-    vst1q_u32(out.as_mut_ptr().add(4), vmovl_high_u16(lo));
-    vst1q_u32(out.as_mut_ptr().add(8), vmovl_u16(vget_low_u16(hi)));
-    vst1q_u32(out.as_mut_ptr().add(12), vmovl_high_u16(hi));
-}
 
 #[inline(always)]
 unsafe fn popcount16(record: *const u8, query: uint8x16_t) -> uint8x16_t {
     vcntq_u8(veorq_u8(vld1q_u8(record), query))
 }
 
-/// 8-byte records: each vector holds two records, and a three-level pairwise
-/// add tree over eight vectors leaves record `i`'s distance in lane `i`.
-struct W8;
+/// `v(0)..v(16)`, each the per-byte counts of one record or part of one, summed
+/// into one lane each. Sums must fit a `u8`.
+#[inline(always)]
+unsafe fn sum16(v: impl Fn(usize) -> uint8x16_t) -> uint8x16_t {
+    let t = |k: usize| vpaddq_u8(v(2 * k), v(2 * k + 1));
+    let u = |k: usize| vpaddq_u8(t(2 * k), t(2 * k + 1));
+    vpaddq_u8(vpaddq_u8(u(0), u(1)), vpaddq_u8(u(2), u(3)))
+}
 
-impl BlockScanner for W8 {
-    const WIDTH: usize = 8;
+/// Bit `4 * lane` for every lane within `limit`, which must fit a `u8`.
+#[inline(always)]
+unsafe fn within_u8(totals: uint8x16_t, limit: u64) -> u64 {
+    let hits = vcleq_u8(totals, vdupq_n_u8(limit as u8));
+    // Narrow each 0x00/0xFF lane to a nibble, then keep one bit per lane.
+    let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
+    vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles)) & 0x1111_1111_1111_1111
+}
+
+/// Bit `8 * lane` for every lane within `limit`, which must fit a `u16`.
+#[inline(always)]
+unsafe fn within_u16(totals: uint16x8_t, limit: u64) -> u64 {
+    let hits = vmovn_u16(vcleq_u16(totals, vdupq_n_u16(limit as u16)));
+    vget_lane_u64::<0>(vreinterpret_u64_u8(hits)) & 0x0101_0101_0101_0101
+}
+
+/// The rest of [`Block::visit`] for a block's distances, or `totals`.
+#[inline(always)]
+unsafe fn visit_u8(
+    totals: uint8x16_t,
+    limit: u64,
+    f: impl FnMut(u64, usize) -> Option<u64>,
+) -> Option<u64> {
+    let within = within_u8(totals, limit);
+    if within == 0 {
+        return Some(limit);
+    }
+    let mut lanes = [0u8; 16];
+    vst1q_u8(lanes.as_mut_ptr(), totals);
+    visit_lanes::<_, 4>(&lanes, within, 0x1111_1111_1111_1111, limit, f)
+}
+
+/// [`visit_u8`] for `u16` distances.
+#[inline(always)]
+unsafe fn visit_u16(
+    totals: uint16x8_t,
+    limit: u64,
+    f: impl FnMut(u64, usize) -> Option<u64>,
+) -> Option<u64> {
+    let within = within_u16(totals, limit);
+    if within == 0 {
+        return Some(limit);
+    }
+    let mut lanes = [0u16; 8];
+    vst1q_u16(lanes.as_mut_ptr(), totals);
+    visit_lanes::<_, 8>(&lanes, within, 0x0101_0101_0101_0101, limit, f)
+}
+
+/// Visits the lanes whose bit, `STRIDE` apart, is set in `within`; it is `all`
+/// when every lane's is.
+#[inline(always)]
+fn visit_lanes<T: Copy + Into<u64>, const STRIDE: u32>(
+    totals: &[T],
+    mut within: u64,
+    all: u64,
+    mut limit: u64,
+    mut f: impl FnMut(u64, usize) -> Option<u64>,
+) -> Option<u64> {
+    // Dense results visit every lane without searching for it.
+    let dense = within == all;
+    let mut lane = 0;
+    while within != 0 {
+        if !dense {
+            lane = (within.trailing_zeros() / STRIDE) as usize;
+        }
+        within &= within - 1;
+        limit = f(totals[lane].into(), lane)?;
+        lane += 1;
+    }
+    Some(limit)
+}
+
+/// [`Block::visit_near`], where `start` is the first 16 bytes of the query.
+#[inline(always)]
+unsafe fn visit_near<B: Block>(
+    block: &B,
+    start: uint8x16_t,
+    records: *const u8,
+    mut limit: u64,
+    near: &mut usize,
+    mut f: impl FnMut(u64, usize) -> Option<u64>,
+) -> Option<u64> {
+    let width = block.width();
+    let totals = sum16(|k| popcount16(records.add(k * width), start));
+    let mut within = within_u8(totals, limit);
+    while within != 0 {
+        let lane = (within.trailing_zeros() / 4) as usize;
+        within &= within - 1;
+        *near += 1;
+        let distance = block.distance(records.add(lane * width));
+        if distance <= limit {
+            limit = f(distance, lane)?;
+        }
+    }
+    Some(limit)
+}
+
+/// Loaded at byte offset `n` (0 to 16), `0xFF` in the last `n` lanes and zero
+/// in the others; at offset `32 - n`, `0xFF` in the first `n`.
+static LANES: [u8; 48] = {
+    let mut lanes = [0; 48];
+    let mut i = 16;
+    while i < 32 {
+        lanes[i] = 0xFF;
+        i += 1;
+    }
+    lanes
+};
+
+#[inline(always)]
+unsafe fn first_lanes(n: usize) -> uint8x16_t {
+    debug_assert!(n <= 16);
+    vld1q_u8(LANES.as_ptr().add(32 - n))
+}
+
+#[inline(always)]
+unsafe fn last_lanes(n: usize) -> uint8x16_t {
+    debug_assert!(n <= 16);
+    vld1q_u8(LANES.as_ptr().add(n))
+}
+
+/// 8-byte records, two to a vector.
+#[derive(Clone, Copy)]
+struct W8(uint8x16_t);
+
+impl Block for W8 {
     const RECORDS: usize = 16;
-    const MAX_DIST: u64 = 64;
-    const LANE_SHIFT: u32 = 2;
-    type Query = uint8x16_t;
-    type Totals = uint8x16_t;
 
     #[inline(always)]
-    unsafe fn load_query(query: *const u8) -> uint8x16_t {
-        vreinterpretq_u8_u64(vdupq_n_u64(query.cast::<u64>().read_unaligned()))
+    unsafe fn new(query: &[u8]) -> Self {
+        assert_eq!(query.len(), 8);
+        let query = query.as_ptr().cast::<u64>().read_unaligned();
+        Self(vreinterpretq_u8_u64(vdupq_n_u64(query)))
     }
 
     #[inline(always)]
-    unsafe fn totals(base: *const u8, q: uint8x16_t) -> uint8x16_t {
-        let v = |k: usize| popcount16(base.add(16 * k), q);
-        let t0 = vpaddq_u8(v(0), v(1));
-        let t1 = vpaddq_u8(v(2), v(3));
-        let t2 = vpaddq_u8(v(4), v(5));
-        let t3 = vpaddq_u8(v(6), v(7));
-        vpaddq_u8(vpaddq_u8(t0, t1), vpaddq_u8(t2, t3))
+    fn width(&self) -> usize {
+        8
     }
 
     #[inline(always)]
-    unsafe fn mask(totals: uint8x16_t, limit: u64) -> u64 {
-        mask_u8(totals, limit)
-    }
-
-    #[inline(always)]
-    unsafe fn store(totals: uint8x16_t, out: &mut [u32; 16]) {
-        store_u8(totals, out)
-    }
-
-    #[inline(always)]
-    unsafe fn distance(record: *const u8, q: uint8x16_t) -> u64 {
-        let query = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(q));
+    unsafe fn distance(&self, record: *const u8) -> u64 {
+        let query = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(self.0));
         (record.cast::<u64>().read_unaligned() ^ query).count_ones() as u64
     }
-}
-
-/// 16-byte records: a four-level pairwise add tree over sixteen popcount
-/// vectors leaves record `i`'s distance in lane `i`.
-struct W16;
-
-impl BlockScanner for W16 {
-    const WIDTH: usize = 16;
-    const RECORDS: usize = 16;
-    const MAX_DIST: u64 = 128;
-    const LANE_SHIFT: u32 = 2;
-    type Query = uint8x16_t;
-    type Totals = uint8x16_t;
 
     #[inline(always)]
-    unsafe fn load_query(query: *const u8) -> uint8x16_t {
-        vld1q_u8(query)
-    }
-
-    #[inline(always)]
-    unsafe fn totals(base: *const u8, q: uint8x16_t) -> uint8x16_t {
-        let v = |k: usize| popcount16(base.add(16 * k), q);
+    unsafe fn visit<const TIGHTENS: bool>(
+        &self,
+        records: *const u8,
+        limit: u64,
+        f: impl FnMut(u64, usize) -> Option<u64>,
+    ) -> Option<u64> {
+        let v = |k: usize| popcount16(records.add(16 * k), self.0);
         let t = |k: usize| vpaddq_u8(v(2 * k), v(2 * k + 1));
-        let u0 = vpaddq_u8(t(0), t(1));
-        let u1 = vpaddq_u8(t(2), t(3));
-        let u2 = vpaddq_u8(t(4), t(5));
-        let u3 = vpaddq_u8(t(6), t(7));
-        vpaddq_u8(vpaddq_u8(u0, u1), vpaddq_u8(u2, u3))
-    }
-
-    #[inline(always)]
-    unsafe fn mask(totals: uint8x16_t, limit: u64) -> u64 {
-        mask_u8(totals, limit)
-    }
-
-    #[inline(always)]
-    unsafe fn store(totals: uint8x16_t, out: &mut [u32; 16]) {
-        store_u8(totals, out)
-    }
-
-    #[inline(always)]
-    unsafe fn distance(record: *const u8, q: uint8x16_t) -> u64 {
-        vaddlvq_u8(popcount16(record, q)) as u64
+        let totals = vpaddq_u8(vpaddq_u8(t(0), t(1)), vpaddq_u8(t(2), t(3)));
+        visit_u8(totals, limit, f)
     }
 }
 
-/// 32-byte records: the two halves of each record are summed per lane, a
-/// three-level tree leaves two `u8` partial sums per record, and a widening
-/// pairwise add produces one `u16` distance per lane.
-struct W32;
+/// Records of up to 16 bytes, one vector each. Unless `FULL` (16 bytes), loads
+/// run into the records after it, and those lanes are masked off.
+#[derive(Clone, Copy)]
+struct Narrow<const FULL: bool> {
+    width: usize,
+    query: uint8x16_t,
+    own: uint8x16_t,
+}
 
-impl BlockScanner for W32 {
-    const WIDTH: usize = 32;
-    const RECORDS: usize = 8;
-    const MAX_DIST: u64 = 256;
-    const LANE_SHIFT: u32 = 3;
-    type Query = (uint8x16_t, uint8x16_t);
-    type Totals = uint16x8_t;
+impl<const FULL: bool> Narrow<FULL> {
+    /// The record at `p`, then zeros. Reads nothing else.
+    #[inline(always)]
+    unsafe fn load(p: *const u8, width: usize) -> uint8x16_t {
+        if FULL {
+            return vld1q_u8(p);
+        }
+        let low = load_partial(p, width.min(8));
+        let high = if width > 8 {
+            load_partial(p.add(8), width - 8)
+        } else {
+            0
+        };
+        vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(low), vcreate_u64(high)))
+    }
+}
+
+impl<const FULL: bool> Block for Narrow<FULL> {
+    const RECORDS: usize = 16;
 
     #[inline(always)]
-    unsafe fn load_query(query: *const u8) -> Self::Query {
-        (vld1q_u8(query), vld1q_u8(query.add(16)))
+    unsafe fn new(query: &[u8]) -> Self {
+        let width = query.len();
+        assert!((1..=16).contains(&width) && (width == 16) == FULL);
+        Self {
+            width,
+            query: Self::load(query.as_ptr(), width),
+            own: first_lanes(width),
+        }
     }
 
     #[inline(always)]
-    unsafe fn totals(base: *const u8, q: Self::Query) -> uint16x8_t {
-        let v = |k: usize| {
+    fn width(&self) -> usize {
+        if FULL {
+            16
+        } else {
+            self.width
+        }
+    }
+
+    #[inline(always)]
+    fn overread(&self) -> usize {
+        16 - self.width()
+    }
+
+    #[inline(always)]
+    unsafe fn distance(&self, record: *const u8) -> u64 {
+        let x = veorq_u8(Self::load(record, self.width), self.query);
+        u64::from(vaddlvq_u8(vcntq_u8(x)))
+    }
+
+    #[inline(always)]
+    unsafe fn visit<const TIGHTENS: bool>(
+        &self,
+        records: *const u8,
+        limit: u64,
+        f: impl FnMut(u64, usize) -> Option<u64>,
+    ) -> Option<u64> {
+        let width = self.width();
+        let totals = sum16(|k| {
+            let x = veorq_u8(vld1q_u8(records.add(k * width)), self.query);
+            vcntq_u8(if FULL { x } else { vandq_u8(x, self.own) })
+        });
+        visit_u8(totals, limit, f)
+    }
+}
+
+/// Records of 17 to 64 bytes, `C` vectors each. The last of them ends with the
+/// record and has the lanes it shares with the vector before masked off. With
+/// `FULL`, records are `16 * C` bytes, and there are none.
+#[derive(Clone, Copy)]
+struct Wide<const C: usize, const FULL: bool> {
+    width: usize,
+    query: [uint8x16_t; C],
+    fresh: uint8x16_t,
+}
+
+impl<const C: usize, const FULL: bool> Wide<C, FULL> {
+    /// Per-lane popcount of one record (at most `8 * C` per lane).
+    #[inline(always)]
+    unsafe fn lanes(&self, record: *const u8) -> uint8x16_t {
+        let x = veorq_u8(vld1q_u8(record.add(self.width() - 16)), self.query[C - 1]);
+        let mut lanes = vcntq_u8(if FULL { x } else { vandq_u8(x, self.fresh) });
+        for k in 0..C - 1 {
+            lanes = vaddq_u8(lanes, popcount16(record.add(16 * k), self.query[k]));
+        }
+        lanes
+    }
+}
+
+impl<const C: usize, const FULL: bool> Block for Wide<C, FULL> {
+    const RECORDS: usize = 8;
+    const HAS_NEAR: bool = true;
+
+    #[inline(always)]
+    unsafe fn new(query: &[u8]) -> Self {
+        let width = query.len();
+        assert!((2..=4).contains(&C) && width.div_ceil(16) == C && (width == 16 * C || !FULL));
+        let mut chunks = [vld1q_u8(query.as_ptr().add(width - 16)); C];
+        for (k, chunk) in chunks[..C - 1].iter_mut().enumerate() {
+            *chunk = vld1q_u8(query.as_ptr().add(16 * k));
+        }
+        Self {
+            width,
+            query: chunks,
+            fresh: last_lanes(width - 16 * (C - 1)),
+        }
+    }
+
+    #[inline(always)]
+    fn width(&self) -> usize {
+        if FULL {
+            16 * C
+        } else {
+            self.width
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn distance(&self, record: *const u8) -> u64 {
+        u64::from(vaddlvq_u8(self.lanes(record)))
+    }
+
+    #[inline(always)]
+    unsafe fn visit<const TIGHTENS: bool>(
+        &self,
+        records: *const u8,
+        limit: u64,
+        f: impl FnMut(u64, usize) -> Option<u64>,
+    ) -> Option<u64> {
+        let width = self.width();
+        let v = |k: usize| self.lanes(records.add(k * width));
+        let t = |k: usize| vpaddq_u8(v(2 * k), v(2 * k + 1));
+        let totals = if C < 4 {
+            vpaddlq_u8(vpaddq_u8(vpaddq_u8(t(0), t(1)), vpaddq_u8(t(2), t(3))))
+        } else {
+            // Eight lanes of 32 would overflow a `u8`.
+            let u = |k: usize| vpaddlq_u8(vpaddq_u8(t(2 * k), t(2 * k + 1)));
+            vpaddq_u16(u(0), u(1))
+        };
+        visit_u16(totals, limit, f)
+    }
+
+    #[inline(always)]
+    unsafe fn visit_near(
+        &self,
+        records: *const u8,
+        limit: u64,
+        near: &mut usize,
+        f: impl FnMut(u64, usize) -> Option<u64>,
+    ) -> Option<u64> {
+        visit_near(self, self.query[0], records, limit, near, f)
+    }
+}
+
+/// Records of more than 64 bytes, compared one at a time and given up once over
+/// the limit. The last vector is read as in [`Wide`].
+#[derive(Clone, Copy)]
+struct Long {
+    width: usize,
+    query: *const u8,
+    fresh: uint8x16_t,
+    /// Vectors before the last, beyond a multiple of 64 bytes.
+    odd: usize,
+}
+
+impl Long {
+    /// The distance, or if that is over `limit`, a number that also is.
+    #[inline(always)]
+    unsafe fn distance_within(&self, record: *const u8, limit: u64) -> u64 {
+        let v = |at: usize| popcount16(record.add(at), vld1q_u8(self.query.add(at)));
+        if limit <= NEAR_LIMIT {
+            let start = u64::from(vaddlvq_u8(v(0)));
+            if start > limit {
+                return start;
+            }
+        }
+        // Per-lane popcount of 64 bytes (at most 32 per lane).
+        let four = |at: usize| {
             vaddq_u8(
-                popcount16(base.add(32 * k), q.0),
-                popcount16(base.add(32 * k + 16), q.1),
+                vaddq_u8(v(at), v(at + 16)),
+                vaddq_u8(v(at + 32), v(at + 48)),
             )
         };
-        let t0 = vpaddq_u8(v(0), v(1));
-        let t1 = vpaddq_u8(v(2), v(3));
-        let t2 = vpaddq_u8(v(4), v(5));
-        let t3 = vpaddq_u8(v(6), v(7));
-        vpaddlq_u8(vpaddq_u8(vpaddq_u8(t0, t1), vpaddq_u8(t2, t3)))
-    }
-
-    #[inline(always)]
-    unsafe fn mask(totals: uint16x8_t, limit: u64) -> u64 {
-        let hits = vmovn_u16(vcleq_u16(totals, vdupq_n_u16(limit as u16)));
-        vget_lane_u64::<0>(vreinterpret_u64_u8(hits)) & 0x0101_0101_0101_0101
-    }
-
-    #[inline(always)]
-    unsafe fn store(totals: uint16x8_t, out: &mut [u32; 16]) {
-        vst1q_u32(out.as_mut_ptr(), vmovl_u16(vget_low_u16(totals)));
-        vst1q_u32(out.as_mut_ptr().add(4), vmovl_high_u16(totals));
-    }
-
-    #[inline(always)]
-    unsafe fn distance(record: *const u8, q: Self::Query) -> u64 {
-        vaddlvq_u8(vaddq_u8(
-            popcount16(record, q.0),
-            popcount16(record.add(16), q.1),
-        )) as u64
-    }
-}
-
-/// 64-byte records: four quarters are summed per lane, a two-level tree
-/// leaves four `u8` partial sums per record, and two widening pairwise adds
-/// produce one `u32` distance per lane.
-struct W64;
-
-impl BlockScanner for W64 {
-    const WIDTH: usize = 64;
-    const RECORDS: usize = 4;
-    const MAX_DIST: u64 = 512;
-    const LANE_SHIFT: u32 = 4;
-    type Query = [uint8x16_t; 4];
-    type Totals = uint32x4_t;
-
-    #[inline(always)]
-    unsafe fn load_query(query: *const u8) -> Self::Query {
-        [
-            vld1q_u8(query),
-            vld1q_u8(query.add(16)),
-            vld1q_u8(query.add(32)),
-            vld1q_u8(query.add(48)),
-        ]
-    }
-
-    #[inline(always)]
-    unsafe fn totals(base: *const u8, q: Self::Query) -> uint32x4_t {
-        let v = |k: usize| Self::lanes(base.add(64 * k), q);
-        let x = vpaddq_u8(vpaddq_u8(v(0), v(1)), vpaddq_u8(v(2), v(3)));
-        vpaddlq_u16(vpaddlq_u8(x))
-    }
-
-    #[inline(always)]
-    unsafe fn mask(totals: uint32x4_t, limit: u64) -> u64 {
-        let hits = vmovn_u32(vcleq_u32(totals, vdupq_n_u32(limit as u32)));
-        vget_lane_u64::<0>(vreinterpret_u64_u16(hits)) & 0x0001_0001_0001_0001
-    }
-
-    #[inline(always)]
-    unsafe fn store(totals: uint32x4_t, out: &mut [u32; 16]) {
-        vst1q_u32(out.as_mut_ptr(), totals);
-    }
-
-    #[inline(always)]
-    unsafe fn distance(record: *const u8, q: Self::Query) -> u64 {
-        vaddlvq_u8(Self::lanes(record, q)) as u64
-    }
-}
-
-impl W64 {
-    /// Per-lane popcount of one record (at most 32 per lane).
-    #[inline(always)]
-    unsafe fn lanes(record: *const u8, q: [uint8x16_t; 4]) -> uint8x16_t {
-        vaddq_u8(
-            vaddq_u8(popcount16(record, q[0]), popcount16(record.add(16), q[1])),
-            vaddq_u8(
-                popcount16(record.add(32), q[2]),
-                popcount16(record.add(48), q[3]),
-            ),
-        )
-    }
-}
-
-/// Distance limit for `max_dist`, where negative means unlimited.
-#[inline(always)]
-fn limit_for<S: BlockScanner>(max_dist: i64) -> u64 {
-    if max_dist < 0 {
-        S::MAX_DIST
-    } else {
-        (max_dist as u64).min(S::MAX_DIST)
-    }
-}
-
-/// SAFETY: `records.len()` is a multiple of `S::WIDTH` and
-/// `query.len() == S::WIDTH`.
-#[inline(always)]
-unsafe fn first<S: BlockScanner>(records: &[u8], query: &[u8], max_dist: i64) -> Option<usize> {
-    debug_assert_eq!(query.len(), S::WIDTH);
-    let count = records.len() / S::WIDTH;
-    if count == 0 {
-        return None;
-    }
-    if max_dist < 0 || max_dist as u64 >= S::MAX_DIST {
-        return Some(0);
-    }
-    let limit = max_dist as u64;
-    let q = S::load_query(query.as_ptr());
-    let base = records.as_ptr();
-    let mut index = 0;
-    while index + S::RECORDS <= count {
-        let mask = S::mask(S::totals(base.add(index * S::WIDTH), q), limit);
-        if mask != 0 {
-            return Some(index + (mask.trailing_zeros() >> S::LANE_SHIFT) as usize);
-        }
-        index += S::RECORDS;
-    }
-    while index < count {
-        if S::distance(base.add(index * S::WIDTH), q) <= limit {
-            return Some(index);
-        }
-        index += 1;
-    }
-    None
-}
-
-/// SAFETY: as for [`first`].
-#[inline(always)]
-unsafe fn best<S: BlockScanner>(
-    records: &[u8],
-    query: &[u8],
-    max_dist: i64,
-) -> Option<(u64, usize)> {
-    debug_assert_eq!(query.len(), S::WIDTH);
-    let count = records.len() / S::WIDTH;
-    // A record is reported only if its distance is at most `limit`: first
-    // `max_dist`, then one less than the best distance seen, so equal
-    // distances keep the lowest index.
-    let mut limit = limit_for::<S>(max_dist);
-    let mut best = None;
-    let q = S::load_query(query.as_ptr());
-    let base = records.as_ptr();
-    let mut totals = [0u32; 16];
-    let mut index = 0;
-    while index + S::RECORDS <= count {
-        let block = S::totals(base.add(index * S::WIDTH), q);
-        let mut mask = S::mask(block, limit);
-        if mask != 0 {
-            S::store(block, &mut totals);
-            while mask != 0 {
-                let lane = (mask.trailing_zeros() >> S::LANE_SHIFT) as usize;
-                mask &= mask - 1;
-                let distance = totals[lane] as u64;
-                // Lanes were selected with the limit in force at the start of
-                // the block; an earlier lane may have tightened it since.
-                if distance <= limit {
-                    best = Some((distance, index + lane));
-                    if distance == 0 {
-                        return best;
-                    }
-                    limit = distance - 1;
-                }
+        let last = self.width - 16;
+        let end = (self.width - 1) / 64 * 64;
+        let mut distance = 0;
+        let mut at = 0;
+        while at + 128 <= end {
+            distance += u64::from(vaddlvq_u8(vaddq_u8(four(at), four(at + 64))));
+            if distance > limit {
+                return distance;
             }
+            at += 128;
         }
-        index += S::RECORDS;
+
+        // Going up, as hardware prefetchers expect.
+        let mut lanes = vdupq_n_u8(0);
+        if at < end {
+            lanes = four(at);
+        }
+        // The same for every record, so these branches are free.
+        if self.odd > 0 {
+            lanes = vaddq_u8(lanes, v(end));
+        }
+        if self.odd > 1 {
+            lanes = vaddq_u8(lanes, v(end + 16));
+        }
+        if self.odd > 2 {
+            lanes = vaddq_u8(lanes, v(end + 32));
+        }
+        let x = veorq_u8(vld1q_u8(record.add(last)), vld1q_u8(self.query.add(last)));
+        lanes = vaddq_u8(lanes, vcntq_u8(vandq_u8(x, self.fresh)));
+        distance + u64::from(vaddlvq_u8(lanes))
     }
-    while index < count {
-        let distance = S::distance(base.add(index * S::WIDTH), q);
+}
+
+impl Block for Long {
+    const RECORDS: usize = 1;
+    const HAS_NEAR: bool = true;
+
+    #[inline(always)]
+    unsafe fn new(query: &[u8]) -> Self {
+        let width = query.len();
+        assert!(width > 64);
+        Self {
+            width,
+            query: query.as_ptr(),
+            fresh: last_lanes((width - 1) % 16 + 1),
+            odd: (width - 1) / 16 % 4,
+        }
+    }
+
+    #[inline(always)]
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    #[inline(always)]
+    unsafe fn distance(&self, record: *const u8) -> u64 {
+        self.distance_within(record, u64::MAX)
+    }
+
+    #[inline(always)]
+    unsafe fn visit<const TIGHTENS: bool>(
+        &self,
+        records: *const u8,
+        limit: u64,
+        mut f: impl FnMut(u64, usize) -> Option<u64>,
+    ) -> Option<u64> {
+        let distance = self.distance_within(records, limit);
         if distance <= limit {
-            best = Some((distance, index));
-            if distance == 0 {
-                return best;
-            }
-            limit = distance - 1;
+            return f(distance, 0);
         }
-        index += 1;
+        Some(limit)
     }
-    best
-}
 
-/// SAFETY: as for [`first`].
-#[inline(always)]
-unsafe fn all<S: BlockScanner>(
-    records: &[u8],
-    query: &[u8],
-    max_dist: i64,
-    mut emit: impl FnMut(u64, usize),
-) {
-    debug_assert_eq!(query.len(), S::WIDTH);
-    let count = records.len() / S::WIDTH;
-    let limit = limit_for::<S>(max_dist);
-    let q = S::load_query(query.as_ptr());
-    let base = records.as_ptr();
-    let mut totals = [0u32; 16];
-    let mut index = 0;
-    while index + S::RECORDS <= count {
-        let block = S::totals(base.add(index * S::WIDTH), q);
-        let mut mask = S::mask(block, limit);
-        if mask != 0 {
-            S::store(block, &mut totals);
-            if mask == S::FULL {
-                for (lane, &distance) in totals[..S::RECORDS].iter().enumerate() {
-                    emit(distance as u64, index + lane);
-                }
-            } else {
-                while mask != 0 {
-                    let lane = (mask.trailing_zeros() >> S::LANE_SHIFT) as usize;
-                    mask &= mask - 1;
-                    emit(totals[lane] as u64, index + lane);
-                }
-            }
-        }
-        index += S::RECORDS;
-    }
-    while index < count {
-        let distance = S::distance(base.add(index * S::WIDTH), q);
-        if distance <= limit {
-            emit(distance, index);
-        }
-        index += 1;
+    #[inline(always)]
+    unsafe fn visit_near(
+        &self,
+        records: *const u8,
+        limit: u64,
+        near: &mut usize,
+        f: impl FnMut(u64, usize) -> Option<u64>,
+    ) -> Option<u64> {
+        visit_near(self, vld1q_u8(self.query), records, limit, near, f)
     }
 }
 
-pub(crate) fn visit_matches(
-    records: &[u8],
-    query: &[u8],
-    max_dist: i64,
-    emit: impl FnMut(u64, usize),
-) {
-    unsafe {
-        match query.len() {
-            8 => all::<W8>(records, query, max_dist, emit),
-            16 => all::<W16>(records, query, max_dist, emit),
-            32 => all::<W32>(records, query, max_dist, emit),
-            64 => all::<W64>(records, query, max_dist, emit),
-            _ => unreachable!(),
-        }
-    }
-}
-
-macro_rules! scanners {
-    ($scanner:ty, $first:ident, $best:ident, $all:ident) => {
-        pub(crate) fn $first(records: &[u8], query: &[u8], max_dist: i64) -> Option<usize> {
-            assert_eq!(query.len(), <$scanner>::WIDTH);
-            unsafe { first::<$scanner>(records, query, max_dist) }
-        }
-
-        pub(crate) fn $best(records: &[u8], query: &[u8], max_dist: i64) -> Option<(u64, usize)> {
-            assert_eq!(query.len(), <$scanner>::WIDTH);
-            unsafe { best::<$scanner>(records, query, max_dist) }
-        }
-
-        pub(crate) fn $all(records: &[u8], query: &[u8], max_dist: i64) -> Vec<(u64, usize)> {
-            assert_eq!(query.len(), <$scanner>::WIDTH);
-            let mut out = Vec::new();
-            unsafe { all::<$scanner>(records, query, max_dist, |d, i| out.push((d, i))) };
-            out
-        }
+/// Evaluates `$body` with `$B` as the [`Block`] for records of `$width` bytes.
+macro_rules! with_scanner {
+    ($width:expr, $B:ident => $body:expr) => {
+        with_block!($width, $B => $body, {
+            8 => W8,
+            1..=15 => Narrow<false>,
+            16 => Narrow<true>,
+            17..=31 => Wide<2, false>,
+            32 => Wide<2, true>,
+            33..=47 => Wide<3, false>,
+            48 => Wide<3, true>,
+            49..=63 => Wide<4, false>,
+            64 => Wide<4, true>,
+            65.. => Long,
+        })
     };
 }
 
-scanners!(W8, array_first_8, array_best_8, array_all_8);
-scanners!(W16, array_first_16, array_best_16, array_all_16);
-scanners!(W32, array_first_32, array_best_32, array_all_32);
-scanners!(W64, array_first_64, array_best_64, array_all_64);
+/// The scanners for records of `width` bytes.
+#[inline]
+pub(crate) fn scanner(width: usize) -> &'static ArrayScanner {
+    with_scanner!(width, B => &ArrayScanner {
+        first: block::first::<B>,
+        best: block::best::<B>,
+        all: block::all::<B>,
+    })
+}
+
+/// [`block::visit`] with the [`Block`] for the query's width.
+#[inline]
+pub(crate) fn visit_matches<F: FnMut(usize, u64, usize)>(
+    records: &[u8],
+    query: &[u8],
+    max_dist: i64,
+    from: (usize, usize),
+    f: F,
+) -> (F, usize) {
+    with_scanner!(query.len(), B => {
+        // SAFETY: `with_scanner` selects the type for the width.
+        unsafe { block::visit::<B, F>(records, query, max_dist, from, f) }
+    })
+}
+
+/// The distance between inputs of the same length, more than 64 bytes, or
+/// `u64::MAX` if it is over `max_dist` and that is not negative.
+pub(crate) fn long_distance(a: &[u8], b: &[u8], max_dist: i64) -> u64 {
+    assert_eq!(a.len(), b.len());
+    let limit = u64::try_from(max_dist).unwrap_or(u64::MAX);
+    // SAFETY: `Long` handles any width over 64 bytes, and checks it.
+    let distance = unsafe { Long::new(b).distance_within(a.as_ptr(), limit) };
+    if distance > limit {
+        u64::MAX
+    } else {
+        distance
+    }
+}
 
 /// Distance between two `WIDTH`-byte records for the pairwise widths.
 ///
@@ -561,162 +632,33 @@ pub(crate) fn pairwise_distances_into(a: &[u8], b: &[u8], width: usize, out: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
-        let mut state = seed;
-        (0..len)
-            .map(|_| {
-                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut v = state;
-                v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                ((v ^ (v >> 31)) >> 56) as u8
-            })
-            .collect()
-    }
-
-    fn distance(a: &[u8], b: &[u8]) -> u64 {
-        a.iter()
-            .zip(b)
-            .map(|(&x, &y)| (x ^ y).count_ones() as u64)
-            .sum()
-    }
-
-    fn within(d: u64, max_dist: i64) -> bool {
-        max_dist < 0 || d <= max_dist as u64
-    }
-
-    type Scanners = (
-        fn(&[u8], &[u8], i64) -> Option<usize>,
-        fn(&[u8], &[u8], i64) -> Option<(u64, usize)>,
-        fn(&[u8], &[u8], i64) -> Vec<(u64, usize)>,
-    );
-
-    fn scanners(width: usize) -> Scanners {
-        match width {
-            8 => (array_first_8, array_best_8, array_all_8),
-            16 => (array_first_16, array_best_16, array_all_16),
-            32 => (array_first_32, array_best_32, array_all_32),
-            64 => (array_first_64, array_best_64, array_all_64),
-            _ => unreachable!(),
-        }
-    }
-
-    fn check(records: &[u8], query: &[u8], max_dist: i64, context: &str) {
-        let width = query.len();
-        let distances: Vec<u64> = records
-            .chunks_exact(width)
-            .map(|record| distance(record, query))
-            .collect();
-        let all: Vec<(u64, usize)> = distances
-            .iter()
-            .enumerate()
-            .filter(|&(_, &d)| within(d, max_dist))
-            .map(|(i, &d)| (d, i))
-            .collect();
-        let first = all.first().map(|&(_, i)| i);
-        let best = all.iter().copied().min();
-        let (scan_first, scan_best, scan_all) = scanners(width);
-        assert_eq!(
-            scan_first(records, query, max_dist),
-            first,
-            "first {context}"
-        );
-        assert_eq!(scan_best(records, query, max_dist), best, "best {context}");
-        assert_eq!(scan_all(records, query, max_dist), all, "all {context}");
-    }
+    use crate::block::tests::{check_scanner, distance, pseudo_random, widths};
 
     #[test]
     fn scanners_match_oracle() {
-        for width in [8usize, 16, 32, 64] {
-            let bits = width as i64 * 8;
-            let limits = [
-                0,
-                1,
-                2,
-                3,
-                bits / 4,
-                bits / 2,
-                bits - 1,
-                bits,
-                bits + 1,
-                255,
-                256,
-                1000,
-                i64::MAX,
-                -1,
-            ];
-            for count in [
-                0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 100,
-            ] {
-                for seed in 0..4u64 {
-                    let query = pseudo_random(width, 0x51 + seed + 16 * width as u64);
-                    let mut records = pseudo_random(count * width, 0xA1 + seed + 16 * width as u64);
-                    // Exact duplicates exercise the lowest-index tie break and
-                    // the exact-match short circuit; the complement record has
-                    // the maximum distance; the near records sit a few bits
-                    // either side of small limits.
-                    for (i, record) in records.chunks_exact_mut(width).enumerate() {
-                        match (i + seed as usize) % 7 {
-                            0 if seed % 2 == 0 => record.copy_from_slice(&query),
-                            1 => record.iter_mut().zip(&query).for_each(|(r, q)| *r = !q),
-                            2 | 3 => {
-                                record.copy_from_slice(&query);
-                                record[i % width] ^= 0b1011 >> (i % 3);
-                            }
-                            _ => {}
-                        }
-                    }
-                    for &max_dist in &limits {
-                        check(
-                            &records,
-                            &query,
-                            max_dist,
-                            &format!("width={width} count={count} seed={seed} max_dist={max_dist}"),
-                        );
-                    }
+        for width in widths() {
+            check_scanner(width, scanner(width));
+        }
+    }
+
+    #[test]
+    fn long_distance_matches_oracle() {
+        for len in (65..=300).chain([1000, 4096]) {
+            let a = pseudo_random(len, 1);
+            let mut near = a.clone();
+            near[len / 2] ^= 1;
+            near[len - 1] ^= 0x80;
+            for b in [pseudo_random(len, 2), near] {
+                let want = distance(&a, &b) as i64;
+                for max_dist in [-1, 0, want - 1, want, want + 1, i64::MAX] {
+                    let within = max_dist < 0 || want <= max_dist;
+                    assert_eq!(
+                        long_distance(&a, &b, max_dist),
+                        if within { want as u64 } else { u64::MAX },
+                        "len={len} distance={want} max_dist={max_dist}"
+                    );
                 }
             }
-        }
-    }
-
-    #[test]
-    fn full_mask_is_every_lane_matching() {
-        fn check<S: BlockScanner>() {
-            let records = vec![0x5Au8; S::WIDTH * S::RECORDS];
-            let query = vec![0xA5u8; S::WIDTH];
-            unsafe {
-                let totals = S::totals(records.as_ptr(), S::load_query(query.as_ptr()));
-                assert_eq!(S::mask(totals, S::MAX_DIST), S::FULL, "width={}", S::WIDTH);
-                assert_ne!(
-                    S::mask(totals, S::MAX_DIST - 1),
-                    S::FULL,
-                    "width={}",
-                    S::WIDTH
-                );
-            }
-        }
-        check::<W8>();
-        check::<W16>();
-        check::<W32>();
-        check::<W64>();
-    }
-
-    #[test]
-    fn best_prefers_lowest_index_among_equal_distances() {
-        for width in [8usize, 16, 32, 64] {
-            let query = vec![0u8; width];
-            let mut records = vec![0xFFu8; width * 40];
-            for &index in &[5usize, 18, 33] {
-                records[index * width] = 0b0000_0011; // distance 2 from the query
-                records[index * width + 1..(index + 1) * width].fill(0);
-            }
-            let (_, scan_best, _) = scanners(width);
-            assert_eq!(
-                scan_best(&records, &query, -1),
-                Some((2, 5)),
-                "width={width}"
-            );
         }
     }
 

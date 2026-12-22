@@ -366,12 +366,12 @@ array best [100000×128, exact match at 100]        158
 array all [100000×128, parallel]                22,660
 ===========================================  =========
 
-Block scanners compare 16 records at a time, so a match on the very first
-record costs a whole block (~5 ns) instead of one comparison; every later
+Array scanners compare a block of records at a time, so a match on the very
+first record costs a whole block (~5 ns) instead of one comparison; every later
 position is several times faster. On AArch64, LLVM's auto-vectorized native
-byte loop is faster than a hand-written NEON byte kernel for these sizes.
-Large array scans are split into chunks that a small built-in thread pool
-claims dynamically.
+byte loop is as fast as hand-written NEON up to 64 bytes. Longer inputs use a
+NEON kernel, which takes half as long for 1 KiB. Large array scans are split
+into chunks that a small built-in thread pool claims dynamically.
 
 Fixed-width array matrix, 1024 records, deterministic random no-match and
 exact-midpoint cases:
@@ -437,6 +437,24 @@ exact midpoint / best           150.4         261.0
 exact midpoint / all            273.8         480.0
 =======================  ============  ============
 
+Records can have any width. If they are longer than 16 bytes and ``max_dist`` is
+at most 48, their first 16 bytes usually rule them out, so that such scans cost
+much the same for any width. ``best_within_dist`` over 1024 random records on an
+Apple M1 Max:
+
+============  ===================  ============
+Record width  within 10 bits (ns)  nearest (ns)
+============  ===================  ============
+4 bytes                     444.5         458.7
+8 bytes                     202.2         219.3
+16 bytes                    325.4         340.5
+20 bytes                    348.4         718.3
+32 bytes                    336.3         644.4
+48 bytes                    334.5         881.0
+64 bytes                    382.3       1,193.7
+128 bytes                   519.9       3,282.6
+============  ===================  ============
+
 For random inputs, the direct APIs also avoid the temporary big integers used
 by an equivalent standard-library implementation:
 
@@ -459,9 +477,10 @@ array scans. Strings use a zero-copy detached path from 4 KiB. Other buffer
 inputs stay attached on standard Python and are copied on free-threaded
 Python. Do not mutate a buffer through another alias or native thread while
 it is being read or copied. Array scans run on
-a built-in thread pool from 512 KiB for widths with a block scanner
-(8/16/32/64 bytes) and from 64 KiB for other widths, the measured crossovers
-on this machine. Set ``HEXHAMMING_NUM_THREADS`` to limit the pool (``1``
+a built-in thread pool once they take long enough for that to pay off: from
+512 KiB of 16-byte records, less of shorter ones (128 KiB of 4 bytes), and more
+of longer ones if ``max_dist`` is tight enough to make them cheap (800 KiB of 64
+bytes). Set ``HEXHAMMING_NUM_THREADS`` to limit the pool (``1``
 disables it). The ``first`` and ``best`` variants scan a short prefix serially
 and stop early, so a match near the start is much faster than one near the
 end; batches of them likewise start serially and only spread across threads
@@ -551,46 +570,24 @@ The script records CPU features and tool versions alongside Criterion output
 and end-to-end Python benchmark JSON. Compare results only between runs from
 the same machine.
 
-On an Emerald Rapids CI runner (Intel Xeon Platinum 8573C), the AVX-512 block
-scanners are 2.5–4.8× faster than the AVX2 scanners for 16-, 32- and 64-byte
-records (the ``Benchmark PR`` comparison on #63). The table below predates
-them: it compares the earlier AVX-512 kernels with the code before them, as
-three-run medians on a Google Cloud ``c4-standard-4`` with an Intel Xeon
-Platinum 8581C (Emerald Rapids):
+Nanoseconds per record for ``best_within_dist`` over 1024 random records, called
+from Rust on GitHub's runners. AVX2 is an AMD EPYC 7763 (Zen 3), AVX-512 an Intel
+Xeon Platinum 8573C (Emerald Rapids), where the AVX2 scanners take about three
+times as long for 8 to 32 bytes:
 
-.. list-table::
-   :header-rows: 1
-
-   * - Workload
-     - Before
-     - After
-     - Speedup
-   * - Python 1024x16 first, random/no-match
-     - 3.222 us
-     - 0.679 us
-     - 4.75x
-   * - Python 1024x16 best, random/no-match
-     - 3.720 us
-     - 0.651 us
-     - 5.72x
-   * - Python 1024x16 all, random/no-match
-     - 3.466 us
-     - 0.710 us
-     - 4.88x
-   * - Python 1024x32 first, random/no-match
-     - 3.199 us
-     - 1.278 us
-     - 2.50x
-   * - Python 1024x32 best, random/no-match
-     - 3.729 us
-     - 1.383 us
-     - 2.70x
-   * - Python 1024x32 all, random/no-match
-     - 3.445 us
-     - 1.377 us
-     - 2.50x
+============  ===================  =============  ======================  ================
+Record width  AVX2, within 3 bits  AVX2, nearest  AVX-512, within 3 bits  AVX-512, nearest
+============  ===================  =============  ======================  ================
+8 bytes                      0.22           0.24                    0.09              0.10
+16 bytes                     0.47           0.49                    0.18              0.19
+20 bytes                     0.87           0.92                    0.84              1.01
+32 bytes                     0.97           1.10                    0.40              0.41
+48 bytes                     0.98           1.47                    1.37              1.87
+64 bytes                     1.09           1.87                    0.84              0.84
+128 bytes                    1.12           4.37                    0.90              3.14
+1024 bytes                   2.04          29.04                    1.01             16.79
+============  ===================  =============  ======================  ================
 
 The AVX-512 byte kernel also uses masked loads below 64 bytes, improving the
 measured 16-, 32-, 48-, and 63-byte Rust paths by 33%, 50%, 70%, and 194%
-respectively. AVX2-only tuning remains hardware-dependent and should be
-measured separately on a machine without AVX-512.
+respectively.

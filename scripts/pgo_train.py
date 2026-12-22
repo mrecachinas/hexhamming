@@ -36,16 +36,26 @@ def main():
         for n in (8, 16, 20, 32, 64, 127, 1024, 16384)
     }
     catalogs = {}
+    # At least one width for every scan kernel. Code that never runs here is
+    # optimized for size.
     for width, count in (
-        (1, 4096),
+        (4, 4096),
         (8, 4096),
+        (12, 4096),
         (16, 1024),
         (16, 16384),
         (20, 4096),
+        (28, 4096),
         (32, 1024),
         (32, 16384),
+        (40, 4096),
+        (48, 4096),
+        (56, 4096),
+        (60, 4096),
         (64, 4096),
+        (96, 1024),
         (128, 1024),
+        (256, 1024),
     ):
         records = bytearray(rng.randbytes(width * count))
         query = rng.randbytes(width)

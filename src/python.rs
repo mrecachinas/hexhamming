@@ -1067,23 +1067,22 @@ fn check_bytes_arrays_all_within_dist_into(
                 ));
             }
 
-            let mut k = 0;
-            crate::batch::compact_matches(big, small, max_dist, |distance, index| {
-                // The GIL stays held, outputs are disjoint and each has room
-                // for one unaligned write per record.
-                unsafe {
-                    std::ptr::write_unaligned(
-                        (d_ptr_addr as *mut u8).add(k * 2) as *mut u16,
-                        distance.to_le(),
-                    );
-                    std::ptr::write_unaligned(
-                        (i_ptr_addr as *mut u8).add(k * 4) as *mut u32,
-                        index.to_le(),
-                    );
-                }
-                k += 1;
-            });
-            Ok(k)
+            let written =
+                crate::batch::compact_matches(big, small, max_dist, move |k, distance, index| {
+                    // The GIL stays held, outputs are disjoint and each has room
+                    // for one unaligned write per record.
+                    unsafe {
+                        std::ptr::write_unaligned(
+                            (d_ptr_addr as *mut u8).add(k * 2) as *mut u16,
+                            (distance as u16).to_le(),
+                        );
+                        std::ptr::write_unaligned(
+                            (i_ptr_addr as *mut u8).add(k * 4) as *mut u32,
+                            (index as u32).to_le(),
+                        );
+                    }
+                });
+            Ok(written)
         },
     )
 }
