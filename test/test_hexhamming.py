@@ -1,7 +1,9 @@
+import gc
 import inspect
 import os
 import random
 import sys
+import weakref
 from platform import machine, python_implementation
 
 import pytest
@@ -149,6 +151,43 @@ def test_catalog_buffer_inputs_and_errors():
         cat.first_many_within(b"\x00", 0)
     with pytest.raises(ValueError, match="`max_dist` must be >=0"):
         cat.first_within(b"\x00\x00", -1)
+
+
+def test_catalog_keeps_bytes_and_copies_other_buffers():
+    records = _lcg_bytes(8 * 64, 41)
+    query = records[80:88]
+    if python_implementation() == "CPython":
+        before = sys.getrefcount(records)
+        catalog = Catalog(records, 8)
+        assert sys.getrefcount(records) == before + 1
+        del catalog
+        assert sys.getrefcount(records) == before
+
+    only_in_catalog = Catalog(bytes(bytearray(records)), 8)
+    assert only_in_catalog.all_within(query, 0) == [(0, 10)]
+
+    mutable = bytearray(records)
+    catalog = Catalog(mutable, 8)
+    mutable[:] = bytes(len(mutable))
+    assert catalog.all_within(query, 0) == [(0, 10)]
+
+
+def test_catalog_of_a_bytes_subclass_can_be_part_of_a_cycle():
+    class Tagged(bytes):
+        pass
+
+    class Canary:
+        pass
+
+    records = Tagged(b"abcd")
+    records.canary = Canary()
+    records.catalog = Catalog(records, 2)
+    assert records.catalog.first_within(b"cd", 0) == 1
+    alive = weakref.ref(records.canary)
+    del records
+    for _ in range(3):  # PyPy takes more than one.
+        gc.collect()
+    assert alive() is None
 
 
 def test_catalog_queries_release_gil_from_threads():

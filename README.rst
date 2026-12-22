@@ -242,9 +242,9 @@ short-circuiting, and ascending index order for ``all_many``.
 Catalog
 ~~~~~~~
 
-If you query the same fixed-width byte catalog repeatedly, ``Catalog`` copies
-and validates the records once and can optionally build a Multi-Index Hashing
-(MIH) index for small-radius lookups:
+If you query the same fixed-width byte catalog repeatedly, ``Catalog`` validates
+the records once and can optionally build a Multi-Index Hashing (MIH) index for
+small-radius lookups. It reads ``bytes`` in place, and copies any other buffer:
 
 ::
 
@@ -273,9 +273,9 @@ switches to a scan rather than repeatedly checking the same records.
 ``index=True`` requests an index but does not guarantee one: ``has_index`` is
 false when even exact probes are estimated to cost more than a scan (as in the
 small example above), when more than 64 tables are needed, or when the tables
-could exceed 256 MiB. This budget excludes the catalog's own copy of the records
-and about 64 MiB used while building. Either way the results, including
-tie-breaking, are identical to the free functions.
+could exceed 256 MiB. This budget excludes the records, and about 64 MiB used
+while building. Either way the results, including tie-breaking, are identical to
+the free functions.
 
 Measured on an Apple M1 Max with 1M random records, ``best_within`` for a
 different query each time (the free function scans on every core):
@@ -479,7 +479,7 @@ can release the GIL at 16 KiB for pair comparisons and 64 KiB for single-query
 array scans. Strings use a zero-copy detached path from 4 KiB. Other buffer
 inputs stay attached on standard Python and are copied on free-threaded
 Python. Do not mutate a buffer through another alias or native thread while
-it is being read or copied. Array scans run on
+it is being read or copied. Array scans and pairwise distances run on
 a built-in thread pool once they take long enough for that to pay off: from
 512 KiB of 16-byte records, less of shorter ones (128 KiB of 4 bytes), and more
 of longer ones if ``max_dist`` is tight enough to make them cheap (800 KiB of 64
@@ -509,17 +509,18 @@ Batch APIs vs. Python for-loops
 The "loop" columns run the equivalent single-call API inside a Python
 for-loop.
 
-Pairwise distances between two contiguous buffers of ``count`` records:
+Pairwise distances between two contiguous buffers of ``count`` records (Apple
+M1 Max):
 
 ==================  =========  =========  ===========  =========
 Case                loop (ns)  list (ns)  packed (ns)  into (ns)
 ==================  =========  =========  ===========  =========
-pairwise 100×16      10,559.1      326.9        176.7       82.8
-pairwise 1,000×16     109,158    2,474.0      1,004.1      377.7
-pairwise 10,000×16  1,114,309   24,482.0     10,213.5    3,497.0
-pairwise 100×32      10,618.4      364.5        221.5       94.5
-pairwise 1,000×32     109,849    2,875.0      1,520.0      489.9
-pairwise 10,000×32  1,100,303   28,953.9     15,064.2    5,883.6
+pairwise 100×16      16,848.9      410.0        147.6      127.2
+pairwise 1,000×16     179,441    2,889.7        592.1      577.2
+pairwise 10,000×16  1,812,021   28,180.0      5,282.9    5,061.2
+pairwise 100×32      17,183.3      435.0        170.7      150.5
+pairwise 1,000×32     180,318    3,134.9        819.5      806.8
+pairwise 10,000×32  1,816,674   31,253.2      8,465.2    8,263.4
 ==================  =========  =========  ===========  =========
 
 Multi-query catalog scans against a 1,024×16-byte catalog with 100 queries:
@@ -531,28 +532,31 @@ first_many 100×1024×16 (permissive threshold)    2,646.4       467.7
 best_many 100×1024×16 (max_dist=128)            26,027.8     7,871.2
 =============================================  =========  ==========
 
-Dense-match transport for a single query against a 1,024×16-byte catalog:
+Dense-match transport for a single query against a 1,024×16-byte catalog (Apple
+M1 Max):
 
 =====================================  =========  ===========  =========
 Case                                   list (ns)  packed (ns)  into (ns)
 =====================================  =========  ===========  =========
-all 1024×16 (max_dist=128, all match)   18,611.5      1,697.6      967.6
+all 1024×16 (max_dist=128, all match)   28,049.9        630.2      591.5
 =====================================  =========  ===========  =========
 
 Interpretation:
 
-* Pairwise: the ``list`` API is 29–46× faster than the Python for-loop and is
+* Pairwise: the ``list`` API is 40–64× faster than the Python for-loop and is
   the recommended default. ``packed`` and ``into`` skip the per-distance
-  Python ``int`` allocation for another 1.7–2.5× and 4–7× respectively; use
-  them when the caller can consume little-endian ``u64`` bytes directly.
+  Python ``int`` allocation for another 2.5–5.6×; use them when the caller can
+  consume little-endian ``u64`` bytes directly.
 * ``first_many`` with a permissive threshold is a large win (≈5.7×): every
   inner scan stops at its first record, so per-call overhead dominates the
   loop, and a batch of such cheap scans runs serially rather than waking the
   thread pool. ``best_many`` and ``all_many`` scan the whole catalog for each
   query; batches as large as this one are spread across threads (≈3.3×).
+  Catalogs from 16 MiB are read once for many queries instead of once for each,
+  which makes batches another 2–4× faster at 64 MiB (Apple M1 Max).
 * Dense ``all_within_dist``: ``packed`` avoids allocating ``num_records``
-  Python 2-tuples (≈11×); ``into`` additionally reuses caller-owned
-  buffers (≈19×).
+  Python 2-tuples (≈45×); ``into`` additionally reuses caller-owned
+  buffers (≈47×).
 
 x86 (AVX2 and AVX-512)
 ~~~~~~~~~~~~~~~~~~~~~~

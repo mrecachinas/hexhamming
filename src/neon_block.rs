@@ -15,6 +15,7 @@
 //! exact.
 
 use crate::api::{ArrayScanner, NEAR_LIMIT};
+use crate::batch::Slot;
 use crate::block::{self, load_partial, with_block, Block};
 use std::arch::aarch64::*;
 
@@ -603,26 +604,14 @@ macro_rules! dispatch_pair_width {
     };
 }
 
-/// Pairwise distances for a width accepted by [`has_pairwise_kernel`].
-pub(crate) fn pairwise_distances(a: &[u8], b: &[u8], width: usize) -> Vec<u64> {
-    let mut out = Vec::with_capacity(a.len() / width);
-    macro_rules! run {
-        ($w:literal) => {
-            for_each_pair::<$w>(a, b, |_, d| out.push(d))
-        };
-    }
-    dispatch_pair_width!(width, run);
-    out
-}
-
-/// Write little-endian pairwise distances into `out` (8 bytes per record) for
-/// a width accepted by [`has_pairwise_kernel`].
-pub(crate) fn pairwise_distances_into(a: &[u8], b: &[u8], width: usize, out: &mut [u8]) {
-    assert_eq!(out.len(), a.len() / width * 8);
+/// Write the distance of each pair of records to its slot in `out`, for a width
+/// accepted by [`has_pairwise_kernel`].
+pub(crate) fn pairwise_distances_into(a: &[u8], b: &[u8], width: usize, out: &mut [Slot]) {
+    assert_eq!(out.len(), a.len() / width);
     macro_rules! run {
         ($w:literal) => {
             for_each_pair::<$w>(a, b, |i, d| {
-                out[i * 8..i * 8 + 8].copy_from_slice(&d.to_le_bytes())
+                out[i].write(d.to_le_bytes());
             })
         };
     }
@@ -679,14 +668,13 @@ mod tests {
                     .zip(b.chunks_exact(width))
                     .map(|(x, y)| distance(x, y))
                     .collect();
-                assert_eq!(pairwise_distances(&a, &b, width), want, "width={width}");
-                let mut out = vec![0u8; count * 8];
+                let mut out = vec![Slot::uninit(); count];
                 pairwise_distances_into(&a, &b, width, &mut out);
                 let got: Vec<u64> = out
-                    .chunks_exact(8)
-                    .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+                    .iter()
+                    .map(|slot| u64::from_le_bytes(unsafe { slot.assume_init() }))
                     .collect();
-                assert_eq!(got, want, "into width={width}");
+                assert_eq!(got, want, "width={width}");
             }
         }
         assert!(!has_pairwise_kernel(24));

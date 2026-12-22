@@ -211,8 +211,9 @@ fn copy_byte_buffer(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
 
 /// Reusable fixed-width byte catalog.
 ///
-/// Construct with `Catalog(records, width, index=False)`. Records are copied
-/// into Rust-owned storage, so query methods can release the GIL safely.
+/// Construct with `Catalog(records, width, index=False)`. `bytes` are kept and
+/// read in place. Any other buffer could change, so its records are copied.
+/// Either way, query methods can release the GIL safely.
 #[pyclass(frozen, module = "hexhamming", name = "Catalog")]
 struct PyCatalog {
     inner: crate::Catalog,
@@ -268,11 +269,25 @@ impl PyCatalog {
     #[pyo3(signature = (records, width, index=false))]
     fn new(records: &Bound<'_, PyAny>, width: usize, index: bool) -> PyResult<Self> {
         let py = records.py();
-        let records = copy_byte_buffer(records)?;
-        let inner = py
-            .detach(move || crate::Catalog::try_from_owned(records, width, index))
-            .map_err(PyValueError::new_err)?;
-        Ok(Self { inner })
+        // Instances of a subclass can refer to other objects, even this one, and
+        // the garbage collector can't see that it refers to them.
+        let inner = match records.cast_exact::<PyBytes>() {
+            Ok(bytes) => {
+                let owner = Box::new(bytes.clone().unbind());
+                let records = bytes.as_bytes();
+                // SAFETY: bytes are immutable, and exist as long as `owner`.
+                py.detach(move || unsafe {
+                    crate::Catalog::try_from_shared(records, owner, width, index)
+                })
+            }
+            Err(_) => {
+                let records = copy_byte_buffer(records)?;
+                py.detach(move || crate::Catalog::try_from_owned(records, width, index))
+            }
+        };
+        Ok(Self {
+            inner: inner.map_err(PyValueError::new_err)?,
+        })
     }
 
     fn __len__(&self) -> usize {
@@ -755,22 +770,16 @@ fn hamming_distances_bytes_packed<'py>(
 ) -> PyResult<Bound<'py, PyBytes>> {
     with_two_readonly_buffers(a, b, |a, b, can_detach| {
         let count = crate::batch::pair_count(a, b, element_size).map_err(PyValueError::new_err)?;
-        let byte_len = count
-            .checked_mul(8)
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or_else(|| {
-                PyValueError::new_err("distance buffer size overflows platform usize")
-            })?;
-        PyBytes::new_with(py, byte_len, |dst| {
-            // The newly allocated bytes object isn't visible to Python yet.
-            let mut compute = || crate::bytes_pairwise_distances_into(a, b, element_size, dst);
-            let written = if can_detach && a.len() >= ARRAY_GIL_RELEASE_THRESHOLD {
-                py.detach(compute)
-            } else {
-                compute()
-            };
-            written.map(|_| ()).map_err(PyValueError::new_err)
-        })
+        let (bytes, data) = new_bytes_uninit(py, count, 8, "distance")?;
+        // SAFETY: the new object isn't visible to Python yet.
+        let slots = unsafe { crate::batch::slots_at(data, count) };
+        let mut compute = || crate::batch::write_distances(a, b, element_size, slots);
+        if can_detach && a.len() >= ARRAY_GIL_RELEASE_THRESHOLD {
+            py.detach(compute)
+        } else {
+            compute()
+        }
+        Ok(bytes)
     })
 }
 
@@ -957,34 +966,94 @@ fn check_bytes_arrays_all_within_dist_packed<'py>(
     if max_dist < 0 {
         return Err(PyValueError::new_err("`max_dist` must be >=0"));
     }
-    let (dists, idxs) = with_byte_pair(
-        py,
-        array_of_elems,
-        elem_to_compare,
-        ARRAY_GIL_RELEASE_THRESHOLD,
-        |big, small| crate::bytes_array_all_within_dist_packed(big, small, max_dist),
-    )?;
-    let d_byte_len = dists
-        .len()
-        .checked_mul(2)
-        .ok_or_else(|| PyValueError::new_err("distance buffer size overflows platform usize"))?;
-    let i_byte_len = idxs
-        .len()
-        .checked_mul(4)
-        .ok_or_else(|| PyValueError::new_err("index buffer size overflows platform usize"))?;
-    let d_bytes = PyBytes::new_with(py, d_byte_len, |dst| {
-        for (chunk, value) in dst.chunks_exact_mut(2).zip(&dists) {
-            chunk.copy_from_slice(&value.to_le_bytes());
+    with_two_readonly_buffers(array_of_elems, elem_to_compare, |big, small, can_detach| {
+        let can_detach = can_detach && big.len() >= ARRAY_GIL_RELEASE_THRESHOLD;
+        if max_dist >= small.len() as i64 * 8 {
+            // Every record matches, so the outputs' sizes are known.
+            let count = crate::batch::compact_count(big, small).map_err(PyValueError::new_err)?;
+            let (distances, d_data) = new_bytes_uninit(py, count, 2, "distance")?;
+            let (indices, i_data) = new_bytes_uninit(py, count, 4, "index")?;
+            let (d_addr, i_addr) = (d_data as usize, i_data as usize);
+            let compute = || {
+                // SAFETY: one write per record, to objects that aren't visible
+                // to Python yet.
+                let written = crate::batch::compact_matches(
+                    big,
+                    small,
+                    max_dist,
+                    move |k, distance, index| unsafe {
+                        write_match(d_addr, i_addr, k, distance, index)
+                    },
+                );
+                assert_eq!(written, count);
+            };
+            if can_detach {
+                py.detach(compute)
+            } else {
+                compute()
+            }
+            return Ok((distances, indices));
         }
-        Ok(())
-    })?;
-    let i_bytes = PyBytes::new_with(py, i_byte_len, |dst| {
-        for (chunk, value) in dst.chunks_exact_mut(4).zip(&idxs) {
-            chunk.copy_from_slice(&value.to_le_bytes());
+        let compute = || crate::bytes_array_all_within_dist_packed(big, small, max_dist);
+        let (distances, indices) = if can_detach {
+            py.detach(compute)
+        } else {
+            compute()
         }
-        Ok(())
-    })?;
-    Ok((d_bytes, i_bytes))
+        .map_err(PyValueError::new_err)?;
+        let to_bytes = |len: usize, item: usize, what: &str| new_bytes_uninit(py, len, item, what);
+        let (d_bytes, d_data) = to_bytes(distances.len(), 2, "distance")?;
+        for (k, distance) in distances.iter().enumerate() {
+            unsafe { write_le(d_data, k, distance.to_le_bytes()) };
+        }
+        // Make room before the larger copy.
+        drop(distances);
+        let (i_bytes, i_data) = to_bytes(indices.len(), 4, "index")?;
+        for (k, index) in indices.iter().enumerate() {
+            unsafe { write_le(i_data, k, index.to_le_bytes()) };
+        }
+        Ok((d_bytes, i_bytes))
+    })
+}
+
+/// A new `bytes` object for `count` items of `size` bytes, and where to write
+/// them before anyone else sees it. Unlike with `PyBytes::new_with`, they are
+/// not zeroed first.
+fn new_bytes_uninit<'py>(
+    py: Python<'py>,
+    count: usize,
+    size: usize,
+    what: &str,
+) -> PyResult<(Bound<'py, PyBytes>, *mut u8)> {
+    let len = count
+        .checked_mul(size)
+        .and_then(|len| ffi::Py_ssize_t::try_from(len).ok())
+        .ok_or_else(|| {
+            PyValueError::new_err(format!("{what} buffer size overflows platform usize"))
+        })?;
+    // SAFETY: a null pointer asks for uninitialized contents.
+    unsafe {
+        let object = ffi::PyBytes_FromStringAndSize(std::ptr::null(), len);
+        let bytes = Bound::from_owned_ptr_or_err(py, object)?.cast_into_unchecked();
+        Ok((bytes, ffi::PyBytes_AsString(object).cast()))
+    }
+}
+
+/// Write item `k` of an array at `data`.
+///
+/// SAFETY: `data` is valid for writes there.
+#[inline(always)]
+unsafe fn write_le<const N: usize>(data: *mut u8, k: usize, item: [u8; N]) {
+    data.cast::<[u8; N]>().add(k).write(item)
+}
+
+/// Write match `k` to arrays of `u16` distances and `u32` indices.
+///
+/// SAFETY: both addresses are valid for writes there.
+#[inline(always)]
+unsafe fn write_match(distances: usize, indices: usize, k: usize, distance: u64, index: usize) {
+    write_le(distances as *mut u8, k, (distance as u16).to_le_bytes());
+    write_le(indices as *mut u8, k, (index as u32).to_le_bytes());
 }
 
 /// Write `check_bytes_arrays_all_within_dist` results into caller-provided
@@ -1069,18 +1138,9 @@ fn check_bytes_arrays_all_within_dist_into(
 
             let written =
                 crate::batch::compact_matches(big, small, max_dist, move |k, distance, index| {
-                    // The GIL stays held, outputs are disjoint and each has room
-                    // for one unaligned write per record.
-                    unsafe {
-                        std::ptr::write_unaligned(
-                            (d_ptr_addr as *mut u8).add(k * 2) as *mut u16,
-                            (distance as u16).to_le(),
-                        );
-                        std::ptr::write_unaligned(
-                            (i_ptr_addr as *mut u8).add(k * 4) as *mut u32,
-                            (index as u32).to_le(),
-                        );
-                    }
+                    // SAFETY: the GIL stays held, outputs are disjoint and each has
+                    // room for one write per record.
+                    unsafe { write_match(d_ptr_addr, i_ptr_addr, k, distance, index) }
                 });
             Ok(written)
         },

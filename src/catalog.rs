@@ -1,7 +1,7 @@
 //! Persistent catalogs and optional multi-index hashing (MIH).
 //!
-//! `Catalog` owns a fixed-width byte catalog once and serves repeated queries
-//! without reacquiring or revalidating the catalog buffer. `Catalog::with_index`
+//! `Catalog` holds on to a fixed-width byte catalog and serves repeated queries
+//! without reacquiring or revalidating its buffer. `Catalog::with_index`
 //! additionally builds a Multi-Index Hashing index: records are split into `m`
 //! substrings, and a table per substring lists the records in each bucket, one
 //! for every value the substring can take. Records close to a query share a
@@ -687,9 +687,33 @@ fn time_ns(calls: usize, mut f: impl FnMut()) -> f64 {
     start.elapsed().as_nanos() as f64 / calls as f64
 }
 
-/// Owned fixed-width byte catalog with an optional MIH index.
+/// The bytes of a catalog.
+enum Records {
+    Owned(Vec<u8>),
+    /// Someone else's, which stay valid and unchanged as long as `_owner` lives.
+    #[cfg(feature = "python")]
+    Shared {
+        bytes: &'static [u8],
+        _owner: Box<dyn std::any::Any + Send + Sync>,
+    },
+}
+
+impl std::ops::Deref for Records {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Records::Owned(bytes) => bytes,
+            #[cfg(feature = "python")]
+            Records::Shared { bytes, .. } => bytes,
+        }
+    }
+}
+
+/// Fixed-width byte catalog with an optional MIH index.
 pub struct Catalog {
-    records: Vec<u8>,
+    records: Records,
     width: usize,
     index: Option<MihIndex>,
 }
@@ -698,16 +722,16 @@ impl Catalog {
     /// Copy `records` into a reusable fixed-width catalog without an index.
     pub fn new(records: &[u8], width: usize) -> Result<Catalog, &'static str> {
         validate_records(records, width)?;
-        Ok(Self::from_owned(records.to_vec(), width, false))
+        Ok(Self::build(Records::Owned(records.to_vec()), width, false))
     }
 
     /// Copy `records` and build an MIH index when the planner can bound memory.
     pub fn with_index(records: &[u8], width: usize) -> Result<Catalog, &'static str> {
         validate_records(records, width)?;
-        Ok(Self::from_owned(records.to_vec(), width, true))
+        Ok(Self::build(Records::Owned(records.to_vec()), width, true))
     }
 
-    fn from_owned(records: Vec<u8>, width: usize, indexed: bool) -> Self {
+    fn build(records: Records, width: usize, indexed: bool) -> Self {
         let index = if indexed {
             MihIndex::build(&records, width)
         } else {
@@ -731,7 +755,25 @@ impl Catalog {
         indexed: bool,
     ) -> Result<Self, &'static str> {
         validate_records(&records, width)?;
-        Ok(Self::from_owned(records, width, indexed))
+        Ok(Self::build(Records::Owned(records), width, indexed))
+    }
+
+    /// A catalog that reads `records` where they are instead of a copy.
+    ///
+    /// SAFETY: they stay valid and unchanged as long as `owner` lives.
+    #[cfg(feature = "python")]
+    pub(crate) unsafe fn try_from_shared(
+        records: &[u8],
+        owner: Box<dyn std::any::Any + Send + Sync>,
+        width: usize,
+        indexed: bool,
+    ) -> Result<Self, &'static str> {
+        validate_records(records, width)?;
+        let shared = Records::Shared {
+            bytes: std::slice::from_raw_parts(records.as_ptr(), records.len()),
+            _owner: owner,
+        };
+        Ok(Self::build(shared, width, indexed))
     }
 
     /// Time linear scans and indexed queries, for the planner to compare.
@@ -867,7 +909,7 @@ impl Catalog {
         &self.records
     }
 
-    /// Bytes used by the index, excluding the owned record bytes.
+    /// Bytes used by the index, excluding the records.
     #[inline]
     pub fn index_memory_overhead_bytes(&self) -> usize {
         self.index.as_ref().map(|index| index.bytes).unwrap_or(0)
