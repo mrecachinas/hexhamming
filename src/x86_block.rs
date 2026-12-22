@@ -1,10 +1,10 @@
 //! AVX2 and AVX-512 catalog scanners, and AVX2 pairwise kernels.
 //!
-//! With AVX2, records of up to 64 bytes are counted a word at a time, which
-//! POPCNT does about as fast as a VPSHUFB table does whole vectors, without the
-//! horizontal sums. Longer ones use the table. A last word or vector that the
-//! record does not fill is read so that it ends with the record, and the bytes
-//! it shares with the one before are masked off.
+//! With AVX2, records of 8, 16, 32 and 64 bytes are counted with a VPSHUFB table
+//! and compared 4 at a time. Longer ones use the table too, but are compared one
+//! by one. Other widths are counted a word at a time with POPCNT. A last word or
+//! vector that the record does not fill is read so that it ends with the record,
+//! and the bytes it shares with the one before are masked off.
 //!
 //! With AVX-512, records of 8, 16, 32 and 64 bytes are compared in blocks of 16.
 //! Each block is XORed with the broadcast query and counted per 8-byte lane with
@@ -132,23 +132,22 @@ impl Block for Short {
     }
 }
 
-/// Records of 8 to 64 bytes, `N` words each. With `FULL`, that is `8 * N` bytes,
-/// and there is nothing to mask off.
+/// Records of 9 to 64 bytes, `N` words each.
 #[derive(Clone, Copy)]
-struct Words<const N: usize, const FULL: bool> {
+struct Words<const N: usize> {
     width: usize,
     query: [u64; N],
     fresh: u64,
 }
 
-impl<const N: usize, const FULL: bool> Block for Words<N, FULL> {
-    const RECORDS: usize = if N <= 2 { 8 } else { 4 };
+impl<const N: usize> Block for Words<N> {
+    const RECORDS: usize = if N == 2 { 8 } else { 4 };
     const HAS_NEAR: bool = N > 2;
 
     #[inline(always)]
     unsafe fn new(query: &[u8]) -> Self {
         let width = query.len();
-        assert!((1..=8).contains(&N) && width.div_ceil(8) == N && (width == 8 * N || !FULL));
+        assert!((2..=8).contains(&N) && width.div_ceil(8) == N);
         let mut words = [load8(query.as_ptr().add(width - 8)); N];
         for (k, word) in words[..N - 1].iter_mut().enumerate() {
             *word = load8(query.as_ptr().add(8 * k));
@@ -162,11 +161,7 @@ impl<const N: usize, const FULL: bool> Block for Words<N, FULL> {
 
     #[inline(always)]
     fn width(&self) -> usize {
-        if FULL {
-            8 * N
-        } else {
-            self.width
-        }
+        self.width
     }
 
     #[inline(always)]
@@ -175,8 +170,8 @@ impl<const N: usize, const FULL: bool> Block for Words<N, FULL> {
         for k in 0..N - 1 {
             distance += popcount8(record.add(8 * k), self.query[k]);
         }
-        let x = load8(record.add(self.width() - 8)) ^ self.query[N - 1];
-        distance + u64::from((if FULL { x } else { x & self.fresh }).count_ones())
+        let last = load8(record.add(self.width - 8)) ^ self.query[N - 1];
+        distance + u64::from((last & self.fresh).count_ones())
     }
 
     #[inline(always)]
@@ -186,7 +181,7 @@ impl<const N: usize, const FULL: bool> Block for Words<N, FULL> {
         limit: u64,
         f: impl FnMut(u64, usize) -> Option<u64>,
     ) -> Option<u64> {
-        let distance = |lane: usize| self.distance(records.add(lane * self.width()));
+        let distance = |lane: usize| self.distance(records.add(lane * self.width));
         visit_each(Self::RECORDS, limit, distance, f)
     }
 
@@ -223,6 +218,7 @@ trait Vector: Copy {
     unsafe fn and(self, other: Self) -> Self;
     /// Bit counts per lane. At least 31 of them can be added without overflow.
     unsafe fn popcount(self) -> Self;
+    unsafe fn zero() -> Self;
     /// Adds the lanes of two bit counts.
     unsafe fn add(self, other: Self) -> Self;
     /// The sum of a bit count's lanes.
@@ -260,6 +256,11 @@ impl Vector for __m256i {
     #[inline(always)]
     unsafe fn and(self, other: Self) -> Self {
         _mm256_and_si256(self, other)
+    }
+
+    #[inline(always)]
+    unsafe fn zero() -> Self {
+        _mm256_setzero_si256()
     }
 
     #[inline(always)]
@@ -302,6 +303,11 @@ impl Vector for __m512i {
     }
 
     #[inline(always)]
+    unsafe fn zero() -> Self {
+        _mm512_setzero_si512()
+    }
+
+    #[inline(always)]
     unsafe fn add(self, other: Self) -> Self {
         _mm512_add_epi64(self, other)
     }
@@ -323,41 +329,59 @@ struct Long<V> {
     odd: usize,
 }
 
+// Not closures: those lack the CPU features of the function they end up in, so
+// that where they are not inlined, neither is any vector instruction in them.
 impl<V: Vector> Long<V> {
+    #[inline(always)]
+    unsafe fn xor(&self, record: *const u8, at: usize) -> V {
+        V::load(record.add(at)).xor(V::load(self.query.add(at)))
+    }
+
+    #[inline(always)]
+    unsafe fn one(&self, record: *const u8, at: usize) -> V {
+        self.xor(record, at).popcount()
+    }
+
+    #[inline(always)]
+    unsafe fn four(&self, record: *const u8, at: usize) -> V {
+        let two = self.one(record, at).add(self.one(record, at + V::BYTES));
+        let at = at + 2 * V::BYTES;
+        two.add(self.one(record, at).add(self.one(record, at + V::BYTES)))
+    }
+
     /// The distance, or if that is over `limit`, a number that also is.
     #[inline(always)]
     unsafe fn distance_within(&self, record: *const u8, limit: u64) -> u64 {
-        let xor = |at: usize| V::load(record.add(at)).xor(V::load(self.query.add(at)));
-        let v = |at: usize| xor(at).popcount();
-        let four = |at: usize| {
-            let (a, b) = (v(at).add(v(at + V::BYTES)), at + 2 * V::BYTES);
-            a.add(v(b).add(v(b + V::BYTES)))
-        };
         let end = (self.width - 1) / (4 * V::BYTES) * (4 * V::BYTES);
         let mut distance = 0;
         let mut at = 0;
         while at + 8 * V::BYTES <= end {
-            distance += four(at).add(four(at + 4 * V::BYTES)).sum();
+            let eight = self.four(record, at);
+            let eight = eight.add(self.four(record, at + 4 * V::BYTES));
+            distance += eight.sum();
             if distance > limit {
                 return distance;
             }
             at += 8 * V::BYTES;
         }
 
-        let mut lanes = xor(self.width - V::BYTES).and(self.fresh).popcount();
+        // Going up, as hardware prefetchers expect.
+        let mut lanes = V::zero();
         if at < end {
-            lanes = lanes.add(four(at));
+            lanes = self.four(record, at);
         }
         // The same for every record, so these branches are free.
         if self.odd > 0 {
-            lanes = lanes.add(v(end));
+            lanes = lanes.add(self.one(record, end));
         }
         if self.odd > 1 {
-            lanes = lanes.add(v(end + V::BYTES));
+            lanes = lanes.add(self.one(record, end + V::BYTES));
         }
         if self.odd > 2 {
-            lanes = lanes.add(v(end + 2 * V::BYTES));
+            lanes = lanes.add(self.one(record, end + 2 * V::BYTES));
         }
+        let last = self.xor(record, self.width - V::BYTES);
+        lanes = lanes.add(last.and(self.fresh).popcount());
         distance + lanes.sum()
     }
 }
@@ -411,6 +435,151 @@ impl<V: Vector> Block for Long<V> {
         f: impl FnMut(u64, usize) -> Option<u64>,
     ) -> Option<u64> {
         visit_near(self, self.query, records, limit, near, f)
+    }
+}
+
+/// Records of 8, 16, 32 or 64 bytes, `V` times 4 at a time.
+#[derive(Clone, Copy)]
+struct Ymm<const WIDTH: usize, const V: usize> {
+    /// The query, repeated to fill a vector, or if it is longer than one, in two.
+    query: [__m256i; 2],
+    start: *const u8,
+}
+
+impl<const WIDTH: usize, const V: usize> Ymm<WIDTH, V> {
+    /// The bits in which up to 64 bytes differ from the query, counted for each 8
+    /// bytes, or if there are more than 32, for each two 8 bytes that are 32 apart.
+    #[inline(always)]
+    unsafe fn sums(&self, records: *const u8) -> __m256i {
+        let mut counts = __m256i::load(records).xor(self.query[0]).popcount();
+        if WIDTH == 64 {
+            let rest = __m256i::load(records.add(32)).xor(self.query[1]);
+            counts = counts.add(rest.popcount());
+        }
+        _mm256_sad_epu8(counts, _mm256_setzero_si256())
+    }
+
+    /// The distances of 4 records. If they are 16 bytes long, the second and the
+    /// third have switched places.
+    #[inline(always)]
+    unsafe fn four(&self, records: *const u8) -> __m256i {
+        match WIDTH {
+            8 => self.sums(records),
+            16 => add_pairs(self.sums(records), self.sums(records.add(32))),
+            _ => {
+                let a = add_pairs(self.sums(records), self.sums(records.add(WIDTH)));
+                let records = records.add(2 * WIDTH);
+                let b = add_pairs(self.sums(records), self.sums(records.add(WIDTH)));
+                _mm256_add_epi64(
+                    _mm256_permute2x128_si256::<0x20>(a, b),
+                    _mm256_permute2x128_si256::<0x31>(a, b),
+                )
+            }
+        }
+    }
+}
+
+/// Vectors stored here to look at their lanes don't straddle two cache lines,
+/// which would delay reading them back.
+#[repr(align(64))]
+struct Aligned<T>(T);
+
+/// Adds each two neighboring lanes. The sums are from `a` and `b` in turn.
+#[inline(always)]
+unsafe fn add_pairs(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_add_epi64(_mm256_unpacklo_epi64(a, b), _mm256_unpackhi_epi64(a, b))
+}
+
+/// Bit `2 * lane` for every 8-byte lane of `distances` that is over the limit.
+#[inline(always)]
+unsafe fn lanes_over(over: __m256i) -> u32 {
+    _mm256_movemask_ps(_mm256_castsi256_ps(over)) as u32
+}
+
+impl<const WIDTH: usize, const V: usize> Block for Ymm<WIDTH, V> {
+    const RECORDS: usize = 4 * V;
+    const HAS_NEAR: bool = WIDTH > 16;
+
+    #[inline(always)]
+    unsafe fn new(query: &[u8]) -> Self {
+        assert!(matches!(WIDTH, 8 | 16 | 32 | 64) && query.len() == WIDTH);
+        let start = query.as_ptr();
+        let query = match WIDTH {
+            8 => [_mm256_set1_epi64x(load8(start) as i64); 2],
+            16 => [_mm256_broadcastsi128_si256(_mm_loadu_si128(start.cast())); 2],
+            _ => [__m256i::load(start), __m256i::load(start.add(WIDTH - 32))],
+        };
+        Self { query, start }
+    }
+
+    #[inline(always)]
+    fn width(&self) -> usize {
+        WIDTH
+    }
+
+    #[inline(always)]
+    unsafe fn distance(&self, record: *const u8) -> u64 {
+        pair_distance::<WIDTH>(record, self.start)
+    }
+
+    #[inline(always)]
+    unsafe fn visit(
+        &self,
+        records: *const u8,
+        limit: u64,
+        mut f: impl FnMut(u64, usize) -> Option<u64>,
+    ) -> Option<u64> {
+        const ALL: u32 = 0b0101_0101;
+        // Distances and the limit fit half a lane, so that comparing halves will
+        // do. Of the others, which are all zero, none is greater.
+        let limits = _mm256_set1_epi64x(limit as i64);
+        let mut distances = [limits; V];
+        let mut over = _mm256_set1_epi64x(-1);
+        for (k, distances) in distances.iter_mut().enumerate() {
+            *distances = self.four(records.add(4 * k * WIDTH));
+            over = over.and(_mm256_cmpgt_epi32(*distances, limits));
+        }
+        if lanes_over(over) == ALL {
+            return Some(limit);
+        }
+        let mut lanes = Aligned([[0u64; 4]; V]);
+        let (mut within, mut all) = (0, 0);
+        for (k, (lanes, &distances)) in lanes.0.iter_mut().zip(&distances).enumerate() {
+            let distances = if WIDTH == 16 {
+                _mm256_permute4x64_epi64::<0b11_01_10_00>(distances)
+            } else {
+                distances
+            };
+            _mm256_store_si256(lanes.as_mut_ptr().cast(), distances);
+            let over = lanes_over(_mm256_cmpgt_epi32(distances, limits));
+            within |= (ALL & !over) << (8 * k);
+            all |= ALL << (8 * k);
+        }
+        let lanes = lanes.0.as_flattened();
+        let mut next = limit;
+        if within == all {
+            for (lane, &distance) in lanes.iter().enumerate() {
+                next = f(distance, lane)?;
+            }
+            return Some(next);
+        }
+        while within != 0 {
+            let lane = within.trailing_zeros() as usize / 2;
+            within &= within - 1;
+            next = f(lanes[lane], lane)?;
+        }
+        Some(next)
+    }
+
+    #[inline(always)]
+    unsafe fn visit_near(
+        &self,
+        records: *const u8,
+        limit: u64,
+        near: &mut usize,
+        f: impl FnMut(u64, usize) -> Option<u64>,
+    ) -> Option<u64> {
+        visit_near(self, self.start, records, limit, near, f)
     }
 }
 
@@ -527,15 +696,22 @@ impl<const WIDTH: usize> Block for Zmm<WIDTH> {
     ) -> Option<u64> {
         let distances = block16_distances::<WIDTH>(records, self.blocks);
         let mut hits = _mm512_cmple_epu32_mask(distances, _mm512_set1_epi32(limit as i32));
+        if hits == 0 {
+            return Some(limit);
+        }
+        let mut lanes = Aligned([0u32; 16]);
+        _mm512_store_si512(lanes.0.as_mut_ptr().cast(), distances);
         let mut next = limit;
-        if hits != 0 {
-            let mut lanes = [0u32; 16];
-            _mm512_storeu_si512(lanes.as_mut_ptr() as *mut __m512i, distances);
-            while hits != 0 {
-                let lane = hits.trailing_zeros() as usize;
-                hits &= hits - 1;
-                next = f(u64::from(lanes[lane]), lane)?;
+        if hits == u16::MAX {
+            for (lane, &distance) in lanes.0.iter().enumerate() {
+                next = f(u64::from(distance), lane)?;
             }
+            return Some(next);
+        }
+        while hits != 0 {
+            let lane = hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            next = f(u64::from(lanes.0[lane]), lane)?;
         }
         Some(next)
     }
@@ -575,13 +751,14 @@ macro_rules! scanners {
             }
 
             #[target_feature(enable = $features)]
-            pub(super) unsafe fn visit<B: Block>(
+            pub(super) unsafe fn visit<B: Block, F: FnMut(usize, u64, usize)>(
                 records: &[u8],
                 query: &[u8],
                 max_dist: i64,
-                f: impl FnMut(u64, usize),
-            ) {
-                block::visit::<B>(records, query, max_dist, f)
+                from: (usize, usize),
+                f: F,
+            ) -> (F, usize) {
+                block::visit::<B, F>(records, query, max_dist, from, f)
             }
         }
     };
@@ -613,17 +790,17 @@ macro_rules! with_scanner {
             use avx2 as $run;
             with_block!($width, $B => $body, {
                 1..=7 => Short,
-                8 => Words<1, true>,
-                9..=15 => Words<2, false>,
-                16 => Words<2, true>,
-                17..=24 => Words<3, false>,
-                25..=31 => Words<4, false>,
-                32 => Words<4, true>,
-                33..=40 => Words<5, false>,
-                41..=48 => Words<6, false>,
-                49..=56 => Words<7, false>,
-                57..=63 => Words<8, false>,
-                64 => Words<8, true>,
+                8 => Ymm<8, 4>,
+                16 => Ymm<16, 4>,
+                32 => Ymm<32, 1>,
+                64 => Ymm<64, 1>,
+                9..=15 => Words<2>,
+                17..=24 => Words<3>,
+                25..=31 => Words<4>,
+                33..=40 => Words<5>,
+                41..=48 => Words<6>,
+                49..=56 => Words<7>,
+                57..=63 => Words<8>,
                 65.. => Long<__m256i>,
             })
         }
@@ -632,30 +809,32 @@ macro_rules! with_scanner {
 
 /// The scanners `algo` has for records of `width` bytes.
 ///
-/// SAFETY: for `ALGO_AVX512`, the CPU supports AVX-512 F and VPOPCNTDQ, and
-/// [`has_avx512_scanner`]; for `ALGO_AVX2`, it supports AVX2. Either needs
-/// POPCNT.
+/// Calling them takes AVX-512 F and VPOPCNTDQ for `ALGO_AVX512`, which must have
+/// one ([`has_avx512_scanner`]), or AVX2 for `ALGO_AVX2`. Both take POPCNT.
 #[inline]
-pub(crate) unsafe fn scanner(algo: u8, width: usize) -> ArrayScanner {
-    with_scanner!(algo, width, (run, B) => ArrayScanner {
-        first: |records, query, max_dist| unsafe { run::first::<B>(records, query, max_dist) },
-        best: |records, query, max_dist| unsafe { run::best::<B>(records, query, max_dist) },
-        all: |records, query, max_dist| unsafe { run::all::<B>(records, query, max_dist) },
+pub(crate) fn scanner(algo: u8, width: usize) -> &'static ArrayScanner {
+    with_scanner!(algo, width, (run, B) => &ArrayScanner {
+        first: run::first::<B>,
+        best: run::best::<B>,
+        all: run::all::<B>,
     })
 }
 
-/// Calls `f(distance, index)` for every record within `max_dist`, in order.
+/// [`block::visit`] with the [`Block`] for `algo` and the query's width.
 ///
-/// SAFETY: as for [`scanner`].
+/// SAFETY: the CPU supports what [`scanner`] says.
 #[inline]
-pub(crate) unsafe fn visit_matches(
+pub(crate) unsafe fn visit_matches<F: FnMut(usize, u64, usize)>(
     algo: u8,
     records: &[u8],
     query: &[u8],
     max_dist: i64,
-    f: impl FnMut(u64, usize),
-) {
-    with_scanner!(algo, query.len(), (run, B) => run::visit::<B>(records, query, max_dist, f))
+    from: (usize, usize),
+    f: F,
+) -> (F, usize) {
+    with_scanner!(algo, query.len(), (run, B) => {
+        run::visit::<B, F>(records, query, max_dist, from, f)
+    })
 }
 
 /// Distance between two records of `WIDTH` bytes, a multiple of 8.
@@ -714,7 +893,7 @@ mod tests {
     fn avx2_scanners_match_oracle() {
         if has_avx2() {
             for width in widths() {
-                check_scanner(width, unsafe { scanner(ALGO_AVX2, width) });
+                check_scanner(width, scanner(ALGO_AVX2, width));
             }
         }
     }
@@ -723,7 +902,7 @@ mod tests {
     fn avx512_scanners_match_oracle() {
         if has_avx512() {
             for width in widths().filter(|&width| has_avx512_scanner(width)) {
-                check_scanner(width, unsafe { scanner(ALGO_AVX512, width) });
+                check_scanner(width, scanner(ALGO_AVX512, width));
             }
         }
     }

@@ -4,6 +4,7 @@ import pytest
 from hexhamming import (
     Catalog,
     check_bytes_arrays_all_within_dist,
+    check_bytes_arrays_all_within_dist_into,
     check_bytes_arrays_all_within_dist_packed,
     check_bytes_arrays_best_within_dist,
     check_bytes_arrays_first_within_dist,
@@ -127,9 +128,11 @@ def test_fixed_width_array_scan_matrix_bench(benchmark, width, scenario, operati
 
 @pytest.mark.benchmark(group="scan_widths")
 @pytest.mark.parametrize("nearest", (False, True), ids=("within_10", "nearest"))
-@pytest.mark.parametrize("width", (8, 20, 32, 48, 64, 128))
+@pytest.mark.parametrize("width", (8, 20, 32, 48, 64, 128, 1024))
 def test_scan_widths_bench(benchmark, width, nearest):
     big, needle, _ = fixed_width_array_case(width, "random_no_match")
+    # At most 128 KiB, which runs on one thread at any width.
+    big = big[: 128 * 1024]
     max_dist = 8 * width if nearest else 10
     benchmark(check_bytes_arrays_best_within_dist, big, needle, max_dist)
 
@@ -144,10 +147,14 @@ def test_indexed_distribution_bench(benchmark, shared):
 
 
 @pytest.mark.benchmark(group="compact_output")
-@pytest.mark.parametrize("pairwise", [True, False], ids=["pairwise", "dense"])
-def test_compact_output_bench(benchmark, pairwise):
-    data = bytes(16 * 100_000)
-    if pairwise:
+@pytest.mark.parametrize("output", ["pairwise", "dense", "dense_into"])
+def test_compact_output_bench(benchmark, output):
+    count = 100_000
+    data = bytes(16 * count)
+    if output == "pairwise":
         benchmark(hamming_distances_bytes_packed, data, data, 16)
-    else:
+    elif output == "dense":
         benchmark(check_bytes_arrays_all_within_dist_packed, data, bytes(16), 0)
+    else:
+        out = bytearray(2 * count), bytearray(4 * count)
+        benchmark(check_bytes_arrays_all_within_dist_into, data, bytes(16), 0, *out)

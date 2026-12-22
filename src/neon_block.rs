@@ -397,10 +397,10 @@ impl Long {
             at += 128;
         }
 
-        let x = veorq_u8(vld1q_u8(record.add(last)), vld1q_u8(self.query.add(last)));
-        let mut lanes = vcntq_u8(vandq_u8(x, self.fresh));
+        // Going up, as hardware prefetchers expect.
+        let mut lanes = vdupq_n_u8(0);
         if at < end {
-            lanes = vaddq_u8(lanes, four(at));
+            lanes = four(at);
         }
         // The same for every record, so these branches are free.
         if self.odd > 0 {
@@ -412,6 +412,8 @@ impl Long {
         if self.odd > 2 {
             lanes = vaddq_u8(lanes, v(end + 32));
         }
+        let x = veorq_u8(vld1q_u8(record.add(last)), vld1q_u8(self.query.add(last)));
+        lanes = vaddq_u8(lanes, vcntq_u8(vandq_u8(x, self.fresh)));
         distance + u64::from(vaddlvq_u8(lanes))
     }
 }
@@ -488,25 +490,27 @@ macro_rules! with_scanner {
 
 /// The scanners for records of `width` bytes.
 #[inline]
-pub(crate) fn scanner(width: usize) -> ArrayScanner {
-    // SAFETY: `with_scanner` selects the type for the width.
-    with_scanner!(width, B => ArrayScanner {
-        first: |records, query, max_dist| unsafe { block::first::<B>(records, query, max_dist) },
-        best: |records, query, max_dist| unsafe { block::best::<B>(records, query, max_dist) },
-        all: |records, query, max_dist| unsafe { block::all::<B>(records, query, max_dist) },
+pub(crate) fn scanner(width: usize) -> &'static ArrayScanner {
+    with_scanner!(width, B => &ArrayScanner {
+        first: block::first::<B>,
+        best: block::best::<B>,
+        all: block::all::<B>,
     })
 }
 
-/// Calls `f(distance, index)` for every record within `max_dist`, in order.
+/// [`block::visit`] with the [`Block`] for the query's width.
 #[inline]
-pub(crate) fn visit_matches(
+pub(crate) fn visit_matches<F: FnMut(usize, u64, usize)>(
     records: &[u8],
     query: &[u8],
     max_dist: i64,
-    f: impl FnMut(u64, usize),
-) {
-    // SAFETY: `with_scanner` selects the type for the width.
-    with_scanner!(query.len(), B => unsafe { block::visit::<B>(records, query, max_dist, f) })
+    from: (usize, usize),
+    f: F,
+) -> (F, usize) {
+    with_scanner!(query.len(), B => {
+        // SAFETY: `with_scanner` selects the type for the width.
+        unsafe { block::visit::<B, F>(records, query, max_dist, from, f) }
+    })
 }
 
 /// The distance between inputs of the same length, more than 64 bytes, or

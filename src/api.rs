@@ -18,6 +18,9 @@ const PAR_THRESHOLD_BYTES: usize = 64 * 1024;
 /// before splitting pays off: they are 0.8x at 256 KiB, 1.4-1.7x at 512 KiB and
 /// 2.5x at 1 MiB. See [`scan_cost`] for others.
 pub(crate) const BLOCK_PAR_THRESHOLD_BYTES: usize = 512 * 1024;
+/// No scan smaller than this is split. That is the threshold for records of one
+/// byte, the lowest. Checking it first saves most scans from computing theirs.
+pub(crate) const MIN_PAR_THRESHOLD_BYTES: usize = BLOCK_PAR_THRESHOLD_BYTES / 16;
 /// Largest limit at which a record's first 16 bytes usually settle that it is
 /// too far. Of those 128 bits, unrelated records differ in 64, give or take 6.
 pub(crate) const NEAR_LIMIT: u64 = 48;
@@ -29,19 +32,39 @@ const SERIAL_PREFIX_MIN_BYTES: usize = 16 * 1024;
 const SERIAL_PREFIX_MAX_BYTES: usize = 256 * 1024;
 const SERIAL_PREFIX_SHARE: usize = 64;
 
-pub(crate) type ArrayFirstScanner = fn(&[u8], &[u8], i64) -> Option<usize>;
-pub(crate) type ArrayBestScanner = fn(&[u8], &[u8], i64) -> Option<(u64, usize)>;
-pub(crate) type ArrayAllScanner = fn(&[u8], &[u8], i64) -> Vec<(u64, usize)>;
-
-#[derive(Clone, Copy)]
+/// The three scans for records of one width. Calling them may take CPU features.
 pub(crate) struct ArrayScanner {
-    pub(crate) first: ArrayFirstScanner,
-    pub(crate) best: ArrayBestScanner,
-    pub(crate) all: ArrayAllScanner,
+    pub(crate) first: unsafe fn(&[u8], &[u8], i64) -> Option<usize>,
+    pub(crate) best: unsafe fn(&[u8], &[u8], i64) -> Option<(u64, usize)>,
+    pub(crate) all: unsafe fn(&[u8], &[u8], i64) -> Vec<(u64, usize)>,
+}
+
+/// What compares a query with records of its width.
+#[derive(Clone, Copy)]
+pub(crate) enum Kernel {
+    /// Many records per call. This CPU supports it.
+    Scanner(&'static ArrayScanner),
+    /// One record per call.
+    Each(BytesKernel),
+}
+
+impl Kernel {
+    #[inline]
+    pub(crate) fn for_width(width: usize) -> Self {
+        match select_array_scanner_for_width(width) {
+            Some(scanner) => Self::Scanner(scanner),
+            None => Self::Each(select_bytes_kernel_for_width(width)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_scanner(&self) -> bool {
+        matches!(self, Self::Scanner(_))
+    }
 }
 
 /// The algorithm whose array scanners to use for records of `width` bytes, if
-/// the selected one has any that this CPU supports.
+/// the selected one has any. This CPU supports them.
 #[inline]
 pub(crate) fn block_backend(width: usize) -> Option<u8> {
     if width == 0 {
@@ -70,53 +93,40 @@ pub(crate) fn block_backend(width: usize) -> Option<u8> {
 }
 
 #[inline]
-pub(crate) fn select_array_scanner_for_width(width: usize) -> Option<ArrayScanner> {
+fn select_array_scanner_for_width(width: usize) -> Option<&'static ArrayScanner> {
     let backend = block_backend(width)?;
     #[cfg(target_arch = "aarch64")]
     if backend == ALGO_NEON {
         return Some(crate::neon_block::scanner(width));
     }
-    // SAFETY: `block_backend` checked the CPU features and the width.
     #[cfg(target_arch = "x86_64")]
-    return Some(unsafe { crate::x86_block::scanner(backend, width) });
+    return Some(crate::x86_block::scanner(backend, width));
     #[cfg(not(target_arch = "x86_64"))]
     None
 }
 
-/// One fixed-width scan (query, threshold and the kernels for its width),
+/// One fixed-width scan (query, threshold and the kernel for its width),
 /// runnable serially or split across threads.
 #[derive(Clone, Copy)]
 pub(crate) struct Scan<'a> {
     query: &'a [u8],
     max_dist: i64,
-    kernel: BytesKernel,
-    scanner: Option<ArrayScanner>,
+    kernel: Kernel,
 }
 
 impl<'a> Scan<'a> {
     #[inline]
     pub(crate) fn new(query: &'a [u8], max_dist: i64) -> Self {
-        Self::with_kernels(
-            query,
-            max_dist,
-            select_bytes_kernel_for_width(query.len()),
-            select_array_scanner_for_width(query.len()),
-        )
+        Self::with_kernel(query, max_dist, Kernel::for_width(query.len()))
     }
 
-    /// Like `new`, with kernels already selected for `query.len()`.
+    /// Like `new`, with the kernel for `query.len()` already selected.
     #[inline]
-    pub(crate) fn with_kernels(
-        query: &'a [u8],
-        max_dist: i64,
-        kernel: BytesKernel,
-        scanner: Option<ArrayScanner>,
-    ) -> Self {
+    pub(crate) fn with_kernel(query: &'a [u8], max_dist: i64, kernel: Kernel) -> Self {
         Self {
             query,
             max_dist,
             kernel,
-            scanner,
         }
     }
 
@@ -128,30 +138,36 @@ impl<'a> Scan<'a> {
     /// Scan size, in bytes, from which splitting across threads pays off.
     #[inline]
     pub(crate) fn parallel_threshold(&self) -> usize {
-        parallel_threshold(self.width(), self.max_dist, self.scanner.is_some())
+        parallel_threshold(self.width(), self.max_dist, self.kernel.is_scanner())
     }
 
     #[inline]
     pub(crate) fn first(&self, records: &[u8]) -> Option<usize> {
-        match self.scanner {
-            Some(scanner) => (scanner.first)(records, self.query, self.max_dist),
-            None => serial_first_within_dist(records, self.query, self.max_dist, self.kernel),
+        let (query, max_dist) = (self.query, self.max_dist);
+        match self.kernel {
+            // SAFETY: the CPU supports it, and the query has the right width.
+            Kernel::Scanner(scanner) => unsafe { (scanner.first)(records, query, max_dist) },
+            Kernel::Each(kernel) => serial_first_within_dist(records, query, max_dist, kernel),
         }
     }
 
     #[inline]
     pub(crate) fn best(&self, records: &[u8]) -> Option<(u64, usize)> {
-        match self.scanner {
-            Some(scanner) => (scanner.best)(records, self.query, self.max_dist),
-            None => serial_best_within_dist(records, self.query, self.max_dist, self.kernel),
+        let (query, max_dist) = (self.query, self.max_dist);
+        match self.kernel {
+            // SAFETY: the CPU supports it, and the query has the right width.
+            Kernel::Scanner(scanner) => unsafe { (scanner.best)(records, query, max_dist) },
+            Kernel::Each(kernel) => serial_best_within_dist(records, query, max_dist, kernel),
         }
     }
 
     #[inline]
     pub(crate) fn all(&self, records: &[u8]) -> Vec<(u64, usize)> {
-        match self.scanner {
-            Some(scanner) => (scanner.all)(records, self.query, self.max_dist),
-            None => serial_all_within_dist(records, self.query, self.max_dist, self.kernel),
+        let (query, max_dist) = (self.query, self.max_dist);
+        match self.kernel {
+            // SAFETY: the CPU supports it, and the query has the right width.
+            Kernel::Scanner(scanner) => unsafe { (scanner.all)(records, query, max_dist) },
+            Kernel::Each(kernel) => serial_all_within_dist(records, query, max_dist, kernel),
         }
     }
 
@@ -159,6 +175,9 @@ impl<'a> Scan<'a> {
     /// answers early matches without waking workers; after it, the lowest
     /// matching chunk wins and later chunks are skipped once it is found.
     pub(crate) fn first_parallel(&self, records: &[u8]) -> Option<usize> {
+        if records.len() < MIN_PAR_THRESHOLD_BYTES {
+            return self.first(records);
+        }
         self.first_split(records, self.parallel_threshold())
     }
 
@@ -200,6 +219,9 @@ impl<'a> Scan<'a> {
     /// limit for the rest; there, an exact match ends the search for every
     /// later chunk, since ties go to the lower index.
     pub(crate) fn best_parallel(&self, records: &[u8]) -> Option<(u64, usize)> {
+        if records.len() < MIN_PAR_THRESHOLD_BYTES {
+            return self.best(records);
+        }
         self.best_split(records, self.parallel_threshold())
     }
 
@@ -242,6 +264,9 @@ impl<'a> Scan<'a> {
     /// `all`, split across threads for large catalogs; chunk results are
     /// concatenated in chunk order, so indices stay ascending.
     pub(crate) fn all_parallel(&self, records: &[u8]) -> Vec<(u64, usize)> {
+        if records.len() < MIN_PAR_THRESHOLD_BYTES {
+            return self.all(records);
+        }
         self.all_split(records, self.parallel_threshold())
     }
 

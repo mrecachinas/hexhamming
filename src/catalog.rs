@@ -13,7 +13,7 @@
 //! still giving large wins for small radii. Widths that would require more
 //! than the supported number of substring tables simply keep a linear catalog.
 
-use crate::api::select_array_scanner_for_width;
+use crate::api::Kernel;
 use crate::par;
 use crate::{
     bytes_array_all_many_within_dist, bytes_array_all_within_dist,
@@ -54,7 +54,7 @@ const MAX_PARALLEL_SPEEDUP: f64 = 4.0;
 fn linear_scan_ns(n: usize, width: usize) -> f64 {
     let bytes = n.saturating_mul(width);
     let serial = (n as f64 * SCAN_NS_PER_RECORD).max(bytes as f64 * SCAN_NS_PER_BYTE);
-    let has_scanner = select_array_scanner_for_width(width).is_some();
+    let has_scanner = Kernel::for_width(width).is_scanner();
     let threshold = crate::api::parallel_threshold(width, -1, has_scanner);
     if bytes >= threshold {
         serial / (bytes as f64 / PARALLEL_SPEEDUP_BYTES).clamp(1.0, MAX_PARALLEL_SPEEDUP)

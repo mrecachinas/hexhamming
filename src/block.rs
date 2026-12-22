@@ -55,57 +55,77 @@ pub(crate) trait Block: Copy {
     }
 }
 
-/// Calls `f(distance, index)` as described at [`Block`].
+/// Calls `f(distance, index)` as described at [`Block`], for all records. Unless
+/// `TIGHTENS`, `f` never returns another limit.
 ///
 /// SAFETY: as for [`Block::new`].
 #[inline(always)]
-unsafe fn scan<B: Block>(
+unsafe fn scan<B: Block, const TIGHTENS: bool>(
     records: &[u8],
     query: &[u8],
     max_dist: i64,
     mut f: impl FnMut(u64, usize) -> Option<u64>,
-) -> Option<u64> {
+) {
     let block = B::new(query);
     let width = block.width();
-    let count = records.len() / width;
-    // Blocks must end early enough not to read past the last record.
-    let readable = records.len().saturating_sub(block.overread()) / width;
     let mut limit = limit_for(width, max_dist);
+    // The next record, and its index. Dividing by the width instead of counting
+    // takes as long as scanning quite a few records.
+    let mut record = records.as_ptr();
     let mut index = 0;
+    let end = record.add(records.len());
 
     // Related records can start alike. Give up on their first bytes once that
     // costs more than it saves.
     let mut try_near = B::HAS_NEAR;
     let (mut groups, mut near) = (0usize, 0usize);
 
-    loop {
-        if try_near && limit <= NEAR_LIMIT && index + GROUP <= count {
-            let base = records.as_ptr().add(index * width);
-            limit = block.visit_near(base, limit, &mut near, |d, lane| f(d, index + lane))?;
+    'limit: loop {
+        if try_near && limit <= NEAR_LIMIT && bytes_between(record, end) >= GROUP * width {
+            let next = block.visit_near(record, limit, &mut near, |d, lane| f(d, index + lane));
+            let Some(next) = next else { return };
+            if TIGHTENS {
+                limit = next;
+            }
             groups += 1;
             try_near = near <= 64 + groups / 2;
             index += GROUP;
+            record = record.add(GROUP * width);
             continue;
         }
-        // While the limit holds, so that vectors made from it stay in registers.
-        let current = limit;
-        while limit == current && index + B::RECORDS <= readable {
-            let base = records.as_ptr().add(index * width);
-            limit = block.visit(base, current, |d, lane| f(d, index + lane))?;
+        // The limit is constant in this loop, so that vectors made from it stay in
+        // registers, and only blocks with a record within it have to check for a
+        // new one. They must end early enough not to read past the last record.
+        while bytes_between(record, end) >= B::RECORDS * width + block.overread() {
+            let next = block.visit(record, limit, |d, lane| f(d, index + lane));
+            let Some(next) = next else { return };
             index += B::RECORDS;
+            record = record.add(B::RECORDS * width);
+            if TIGHTENS && next != limit {
+                limit = next;
+                continue 'limit;
+            }
         }
-        if limit == current {
-            break;
-        }
+        break;
     }
-    while index < count {
-        let distance = block.distance(records.as_ptr().add(index * width));
+    while bytes_between(record, end) >= width {
+        let distance = block.distance(record);
         if distance <= limit {
-            limit = f(distance, index)?;
+            let Some(next) = f(distance, index) else {
+                return;
+            };
+            if TIGHTENS {
+                limit = next;
+            }
         }
         index += 1;
+        record = record.add(width);
     }
-    Some(limit)
+}
+
+#[inline(always)]
+fn bytes_between(from: *const u8, to: *const u8) -> usize {
+    to as usize - from as usize
 }
 
 /// `max_dist` in the range of possible distances; negative means unlimited.
@@ -121,7 +141,7 @@ fn limit_for(width: usize, max_dist: i64) -> u64 {
 #[inline(always)]
 pub(crate) unsafe fn first<B: Block>(records: &[u8], query: &[u8], max_dist: i64) -> Option<usize> {
     let mut first = None;
-    scan::<B>(records, query, max_dist, |_, index| {
+    scan::<B, false>(records, query, max_dist, |_, index| {
         first = Some(index);
         None
     });
@@ -138,35 +158,43 @@ pub(crate) unsafe fn best<B: Block>(
     max_dist: i64,
 ) -> Option<(u64, usize)> {
     let mut best = None;
-    scan::<B>(records, query, max_dist, |distance, index| {
-        // Ties go to the lowest index, so later records must be closer.
-        let least = match best {
-            Some((least, _)) if least <= distance => least,
-            _ => {
-                best = Some((distance, index));
-                distance
-            }
-        };
-        least.checked_sub(1)
+    let mut limit = limit_for(query.len(), max_dist);
+    scan::<B, true>(records, query, max_dist, |distance, index| {
+        if distance <= limit {
+            best = Some((distance, index));
+            // Ties go to the lowest index, so later records must be closer.
+            limit = distance.checked_sub(1)?;
+        }
+        Some(limit)
     });
     best
 }
 
-/// Calls `f(distance, index)` for every record within `max_dist`, in order.
+/// Calls `f(k, distance, index)` for every record within `max_dist`, in order.
+/// `k` counts these and `index` all records, both from `from`. Returns `f` and the
+/// next `k`.
+///
+/// `f` could count for itself, and refer to what its caller owns. But all of that
+/// would be in memory, which `f` might write to, for all the compiler knows. What
+/// is passed in and out can stay in registers.
 ///
 /// SAFETY: as for [`Block::new`].
 #[inline(always)]
-pub(crate) unsafe fn visit<B: Block>(
+pub(crate) unsafe fn visit<B: Block, F: FnMut(usize, u64, usize)>(
     records: &[u8],
     query: &[u8],
     max_dist: i64,
-    mut f: impl FnMut(u64, usize),
-) {
+    from: (usize, usize),
+    mut f: F,
+) -> (F, usize) {
     let limit = limit_for(query.len(), max_dist);
-    scan::<B>(records, query, max_dist, |distance, index| {
-        f(distance, index);
+    let (mut k, base) = from;
+    scan::<B, false>(records, query, max_dist, |distance, index| {
+        f(k, distance, base + index);
+        k += 1;
         Some(limit)
     });
+    (f, k)
 }
 
 /// Every `(distance, index)` within `max_dist`, in index order.
@@ -178,10 +206,20 @@ pub(crate) unsafe fn all<B: Block>(
     query: &[u8],
     max_dist: i64,
 ) -> Vec<(u64, usize)> {
-    let mut out = Vec::new();
-    visit::<B>(records, query, max_dist, |distance, index| {
-        out.push((distance, index))
-    });
+    let mut out: Vec<(u64, usize)> = Vec::new();
+    // Where matches go and for how many there is room, which is quicker to look up
+    // in here than in `vec`.
+    let vec = &mut out;
+    let (mut to, mut room) = (vec.as_mut_ptr(), vec.capacity());
+    let put = move |k, distance, index| {
+        if k == room {
+            crate::batch::grow(vec, k);
+            (to, room) = (vec.as_mut_ptr(), vec.capacity());
+        }
+        to.add(k).write((distance, index));
+    };
+    let (_, count) = visit::<B, _>(records, query, max_dist, (0, 0), put);
+    out.set_len(count);
     out
 }
 
@@ -241,7 +279,7 @@ pub(crate) mod tests {
     }
 
     /// Compares the scanners for records of `width` bytes with a plain loop.
-    pub(crate) fn check_scanner(width: usize, scanner: ArrayScanner) {
+    pub(crate) fn check_scanner(width: usize, scanner: &ArrayScanner) {
         let query = pseudo_random(width, width as u64);
 
         // Unrelated records, among them equal, opposite and similar ones.
@@ -278,7 +316,7 @@ pub(crate) mod tests {
         check(&records, &query, scanner, "one bit apart");
     }
 
-    fn check(records: &[u8], query: &[u8], scanner: ArrayScanner, what: &str) {
+    fn check(records: &[u8], query: &[u8], scanner: &ArrayScanner, what: &str) {
         let width = query.len();
         let distances: Vec<u64> = records
             .chunks_exact(width)
@@ -307,21 +345,17 @@ pub(crate) mod tests {
                 .map(|(i, &d)| (d, i))
                 .collect();
             let context = format!("width={width} max_dist={max_dist}, {what}");
-            assert_eq!(
-                (scanner.first)(records, query, max_dist),
-                all.first().map(|&(_, i)| i),
-                "first {context}"
-            );
-            assert_eq!(
-                (scanner.best)(records, query, max_dist),
-                all.iter().copied().min(),
-                "best {context}"
-            );
-            assert_eq!(
-                (scanner.all)(records, query, max_dist),
-                all,
-                "all {context}"
-            );
+            // SAFETY: the callers checked that the CPU supports these.
+            let (first, best, got) = unsafe {
+                (
+                    (scanner.first)(records, query, max_dist),
+                    (scanner.best)(records, query, max_dist),
+                    (scanner.all)(records, query, max_dist),
+                )
+            };
+            assert_eq!(first, all.first().map(|&(_, i)| i), "first {context}");
+            assert_eq!(best, all.iter().copied().min(), "best {context}");
+            assert_eq!(got, all, "all {context}");
         }
     }
 
