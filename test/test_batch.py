@@ -201,7 +201,6 @@ def test_pairwise_algorithm_invariance():
     for algo in ("classic", "native"):
         assert set_algo(algo) == ""
         assert hamming_distances_bytes(a, b, width) == baseline
-    set_algo("native")
 
 
 # ---------------------------------------------------------------------------

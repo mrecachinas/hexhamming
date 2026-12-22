@@ -52,8 +52,7 @@ fn bench_hex_by_algo(c: &mut Criterion) {
         group.finish();
     }
 
-    // Reset to auto-detect
-    set_algorithm("native").ok();
+    set_algorithm("auto").ok();
 }
 
 /// Benchmark bytes hamming distance across all available algorithms
@@ -83,7 +82,7 @@ fn bench_bytes_by_algo(c: &mut Criterion) {
         group.finish();
     }
 
-    set_algorithm("native").ok();
+    set_algorithm("auto").ok();
 }
 
 /// Benchmark check_bytes_within_dist
@@ -379,9 +378,9 @@ fn bench_fixed_width_scanner_vs_kernel(c: &mut Criterion) {
 
     for &(scanner_algo, kernel_algo) in pairs {
         let scanner_ok = set_algorithm(scanner_algo).is_ok();
-        set_algorithm("native").ok();
+        set_algorithm("auto").ok();
         let kernel_ok = set_algorithm(kernel_algo).is_ok();
-        set_algorithm("native").ok();
+        set_algorithm("auto").ok();
         if !scanner_ok || !kernel_ok {
             continue;
         }
@@ -433,7 +432,7 @@ fn bench_fixed_width_scanner_vs_kernel(c: &mut Criterion) {
         }
     }
 
-    set_algorithm("native").ok();
+    set_algorithm("auto").ok();
 }
 
 fn bench_fixed_width_parallel_crossover(c: &mut Criterion) {

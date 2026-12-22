@@ -6,23 +6,30 @@
 //! order.
 //!
 //! The executor is a small persistent pool rather than a general work-stealing
-//! scheduler. Idle workers spin for a moment before parking, so back-to-back
-//! scans start in 0.5-3 us (more chunks bring in more workers) instead of the
-//! 15-40 us it took to wake rayon's workers. A job only draws in as many
-//! workers as it has chunks for, and each worker flags that it has joined on
-//! its own cache line, so starting and finishing a job involves no contended
-//! read-modify-writes beyond claiming chunks. A job lives on the caller's
-//! stack and the caller works on it too, so it never waits for a parked
-//! worker: it only waits for workers that have joined the job. The pool runs
-//! one job at a time; concurrent or nested callers run their chunks inline. A
-//! forked child gets a fresh pool.
+//! scheduler. While scans arrive back to back, idle workers spin for a moment
+//! before parking, so the next one starts in 0.5-3 us (more chunks bring in
+//! more workers) instead of the 15-40 us it takes to wake them. After an
+//! isolated scan they park at once: spinning would cost every worker's core
+//! more time than the scan itself. A job only wakes as many workers as it has
+//! chunks for, and each worker flags that it has joined on its own cache line,
+//! so starting and finishing a job involves no contended read-modify-writes
+//! beyond claiming chunks. A job lives on the caller's stack and the caller
+//! works on it too, so it never waits for a parked worker: it only waits for
+//! workers that have joined the job. The pool runs one job at a time;
+//! concurrent or nested callers run their chunks inline.
+//!
+//! A forked child gets a fresh pool. Another thread can be anywhere in this
+//! module at the moment of the fork, so nothing here that a child touches may
+//! be guarded by a lock: the child would inherit it held, by a thread that
+//! does not exist there.
 
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 /// A scan at the parallel threshold is split into this many chunks; larger
@@ -35,8 +42,9 @@ const CHUNKS_PER_THREAD: usize = 4;
 /// Record counts per chunk are rounded to this so block scanners (16 records
 /// per block) see no partial blocks except at the very end.
 const RECORD_ALIGN: usize = 16;
-/// How long an idle worker spins before parking. Back-to-back scans (the
-/// common case in loops) then start without a wake-up.
+/// How long an idle worker spins before parking when the last job came within
+/// this time of the one before it. Back-to-back scans (the common case in
+/// loops) then start without a wake-up.
 const SPIN: Duration = Duration::from_micros(50);
 
 /// Threads that work on a job, including the caller. `HEXHAMMING_NUM_THREADS`
@@ -44,8 +52,16 @@ const SPIN: Duration = Duration::from_micros(50);
 /// honored too, since it configured the previous executor.
 #[inline]
 pub(crate) fn threads() -> usize {
-    static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(configured_threads)
+    static THREADS: AtomicUsize = AtomicUsize::new(0);
+    match THREADS.load(Ordering::Relaxed) {
+        0 => {
+            // Racing first calls compute the same value.
+            let threads = configured_threads();
+            THREADS.store(threads, Ordering::Relaxed);
+            threads
+        }
+        threads => threads,
+    }
 }
 
 fn configured_threads() -> usize {
@@ -53,7 +69,7 @@ fn configured_threads() -> usize {
         .iter()
         .find_map(|var| std::env::var(var).ok()?.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()))
 }
 
 // ---------------------------------------------------------------------------
@@ -97,9 +113,21 @@ impl Job {
     }
 }
 
+/// One worker's shared state, on its own cache line so that joining and leaving
+/// a job involves no contended read-modify-writes.
+#[repr(align(128))]
+struct Worker {
+    /// Set while the worker may be reading `job`.
+    active: AtomicBool,
+    /// Set while the worker is parked or about to park.
+    parked: AtomicBool,
+    /// Set once the worker has started.
+    thread: OnceLock<Thread>,
+}
+
 struct Pool {
     /// Workers that started; they are numbered from 1.
-    workers: AtomicUsize,
+    started: AtomicUsize,
     pid: u32,
     busy: AtomicBool,
     generation: AtomicU64,
@@ -107,86 +135,132 @@ struct Pool {
     /// Workers numbered above this sit the current job out, so a job with a
     /// few chunks does not pull every worker's cache traffic into it.
     helpers: AtomicUsize,
-    /// Per worker, by number (slot 0, the caller's, stays clear): set while
-    /// the worker may be reading `job`. Separate lines keep joining and
-    /// leaving a job free of contended read-modify-writes.
-    active: Box<[Padded<AtomicBool>]>,
-    parked: AtomicUsize,
-    wake: Mutex<u64>,
-    wake_cv: Condvar,
+    /// Whether the last job closely followed the one before, so that another
+    /// is likely soon. Timed by the callers: a worker would also be timing how
+    /// long it took to wake up.
+    burst: AtomicBool,
+    epoch: Instant,
+    /// When the last job ended, in nanoseconds after `epoch`.
+    last_end: AtomicU64,
+    /// By number; slot 0, the caller's, stays unused.
+    workers: Box<[Worker]>,
 }
 
 impl Pool {
-    fn start(threads: usize) -> &'static Pool {
-        let pool: &'static Pool = Box::leak(Box::new(Pool {
-            workers: AtomicUsize::new(0),
-            pid: std::process::id(),
+    /// Publish a new pool in place of `stale` and start its workers. If another
+    /// thread publishes one first, returns that; its workers may still be
+    /// starting, and jobs use the ones that have.
+    fn start(threads: usize, pid: u32, stale: *mut Pool) -> &'static Pool {
+        let new = Box::into_raw(Box::new(Pool {
+            started: AtomicUsize::new(0),
+            pid,
             busy: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             job: AtomicPtr::new(ptr::null_mut()),
             helpers: AtomicUsize::new(0),
-            active: (0..threads)
-                .map(|_| Padded(AtomicBool::new(false)))
+            burst: AtomicBool::new(false),
+            epoch: Instant::now(),
+            last_end: AtomicU64::new(0),
+            workers: (0..threads)
+                .map(|_| Worker {
+                    active: AtomicBool::new(false),
+                    parked: AtomicBool::new(false),
+                    thread: OnceLock::new(),
+                })
                 .collect(),
-            parked: AtomicUsize::new(0),
-            wake: Mutex::new(0),
-            wake_cv: Condvar::new(),
         }));
-        for id in 1..threads {
-            let spawned = std::thread::Builder::new()
-                .name(format!("hexhamming-{id}"))
-                .spawn(move || pool.worker(id));
-            if spawned.is_err() {
-                break;
+        if let Err(winner) = POOL.compare_exchange(stale, new, Ordering::AcqRel, Ordering::Acquire)
+        {
+            // SAFETY: `new` was never shared, and published pools are never freed.
+            unsafe {
+                drop(Box::from_raw(new));
+                return &*winner;
             }
-            pool.workers.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: published pools are never freed.
+        let pool: &'static Pool = unsafe { &*new };
+        for id in 1..threads {
+            let spawned = thread::Builder::new()
+                .name(format!("hexhamming-{id}"))
+                .spawn(move || pool.work(id));
+            let Ok(handle) = spawned else {
+                break;
+            };
+            let _ = pool.workers[id].thread.set(handle.thread().clone());
+            pool.started.store(id, Ordering::Release);
         }
         pool
     }
 
-    fn worker(&'static self, id: usize) {
-        let active = &self.active[id].0;
-        let mut seen = self.generation.load(Ordering::Acquire);
+    /// The body of worker `id`.
+    fn work(&'static self, id: usize) {
+        let worker = &self.workers[id];
+        let mut seen = self.generation.load(Ordering::SeqCst);
+        let mut spin = false;
         loop {
-            seen = self.wait_for_job(seen);
-            if id > self.helpers.load(Ordering::Relaxed) {
+            seen = self.wait_for_job(worker, seen, spin);
+            let helpers = self.helpers.load(Ordering::Relaxed);
+            if id > helpers {
+                spin = false;
                 continue;
             }
-            active.store(true, Ordering::SeqCst);
+            worker.active.store(true, Ordering::SeqCst);
             let job = self.job.load(Ordering::SeqCst);
             if !job.is_null() {
+                self.wake_next(id, helpers);
                 // SAFETY: the caller keeps the job alive until it has cleared
                 // `job` and seen every worker's `active` clear.
                 unsafe { (*job).work() };
             }
-            active.store(false, Ordering::Release);
+            worker.active.store(false, Ordering::Release);
+            spin = self.burst.load(Ordering::Relaxed);
         }
     }
 
-    /// Spin, then park, until the generation moves past `seen`.
-    fn wait_for_job(&self, seen: u64) -> u64 {
-        let start = Instant::now();
-        let mut spins = 0u32;
+    /// Wait for the generation to move past `seen`: spinning first if `spin`,
+    /// then parked. A parked worker is only woken for jobs that want its help.
+    fn wait_for_job(&self, worker: &Worker, seen: u64, spin: bool) -> u64 {
+        if spin {
+            let start = Instant::now();
+            let mut spins = 0u32;
+            while spins % 64 != 0 || start.elapsed() < SPIN {
+                let generation = self.generation.load(Ordering::SeqCst);
+                if generation != seen {
+                    return generation;
+                }
+                spins = spins.wrapping_add(1);
+                std::hint::spin_loop();
+            }
+        }
+        // Either this sees the new generation, or `wake_next` sees `parked`:
+        // both sides write one and then read the other, SeqCst.
+        worker.parked.store(true, Ordering::SeqCst);
         loop {
-            let generation = self.generation.load(Ordering::Acquire);
+            let generation = self.generation.load(Ordering::SeqCst);
             if generation != seen {
+                worker.parked.store(false, Ordering::Relaxed);
                 return generation;
             }
-            spins = spins.wrapping_add(1);
-            if spins % 64 == 0 && start.elapsed() > SPIN {
-                let mut published = self.wake.lock().unwrap_or_else(|e| e.into_inner());
-                self.parked.fetch_add(1, Ordering::SeqCst);
-                while *published == seen {
-                    published = self
-                        .wake_cv
-                        .wait(published)
-                        .unwrap_or_else(|e| e.into_inner());
-                }
-                self.parked.fetch_sub(1, Ordering::SeqCst);
-                return *published;
-            }
-            std::hint::spin_loop();
+            thread::park();
         }
+    }
+
+    /// Wake the parked workers among the two that follow `id` in a binary tree
+    /// rooted at the caller (0). Workers pass the wake-up on, so the caller
+    /// starts on the job after at most two of these system calls.
+    fn wake_next(&self, id: usize, helpers: usize) {
+        for next in 2 * id + 1..=(2 * id + 2).min(helpers) {
+            let worker = &self.workers[next];
+            if worker.parked.load(Ordering::SeqCst) {
+                if let Some(thread) = worker.thread.get() {
+                    thread.unpark();
+                }
+            }
+        }
+    }
+
+    fn since_epoch(&self) -> u64 {
+        self.epoch.elapsed().as_nanos() as u64
     }
 
     /// Run `task(chunk)` for every chunk on the caller and the workers. Returns
@@ -211,20 +285,17 @@ impl Pool {
         };
         let helpers = chunks
             .saturating_sub(1)
-            .min(self.workers.load(Ordering::Relaxed));
+            .min(self.started.load(Ordering::Acquire));
         self.helpers.store(helpers, Ordering::Relaxed);
+        let idle = self
+            .since_epoch()
+            .saturating_sub(self.last_end.load(Ordering::Relaxed));
+        self.burst
+            .store(idle < SPIN.as_nanos() as u64, Ordering::Relaxed);
         self.job
             .store(&job as *const Job as *mut Job, Ordering::SeqCst);
-        let generation = self.generation.fetch_add(1, Ordering::Release) + 1;
-        {
-            // Workers register as parked under this lock, so checking here
-            // cannot miss one that is about to wait.
-            let mut published = self.wake.lock().unwrap_or_else(|e| e.into_inner());
-            *published = generation;
-            if self.parked.load(Ordering::SeqCst) > 0 {
-                self.wake_cv.notify_all();
-            }
-        }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.wake_next(0, helpers);
 
         // Every chunk is claimed once this returns; each claimed by a worker
         // is done once that worker's `active` is clear. A worker that has not
@@ -232,17 +303,18 @@ impl Pool {
         // sides are SeqCst), so it never touches the job.
         job.work();
         self.job.store(ptr::null_mut(), Ordering::SeqCst);
-        for slot in self.active.iter() {
+        for worker in &self.workers {
             let mut spins = 0u32;
-            while slot.0.load(Ordering::SeqCst) {
+            while worker.active.load(Ordering::SeqCst) {
                 spins = spins.wrapping_add(1);
                 if spins % 1024 == 0 {
-                    std::thread::yield_now();
+                    thread::yield_now();
                 } else {
                     std::hint::spin_loop();
                 }
             }
         }
+        self.last_end.store(self.since_epoch(), Ordering::Relaxed);
         self.busy.store(false, Ordering::Release);
 
         if let Some(payload) = job.panic.into_inner().unwrap_or_else(|e| e.into_inner()) {
@@ -252,25 +324,26 @@ impl Pool {
     }
 }
 
-static POOL: Mutex<Option<&'static Pool>> = Mutex::new(None);
+static POOL: AtomicPtr<Pool> = AtomicPtr::new(ptr::null_mut());
 
 /// The pool for this process, started on first use, or `None` when only one
 /// thread is configured. A forked child, whose copy has no worker threads,
 /// starts its own.
 fn pool() -> Option<&'static Pool> {
-    let mut slot = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pid = std::process::id();
-    match *slot {
-        Some(pool) if pool.pid == pid => {}
+    let current = POOL.load(Ordering::Acquire);
+    // SAFETY: published pools are never freed.
+    let pool = match unsafe { current.as_ref() } {
+        Some(pool) if pool.pid == pid => pool,
         _ => {
             let threads = configured_threads();
             if threads < 2 {
                 return None;
             }
-            *slot = Some(Pool::start(threads));
+            Pool::start(threads, pid, current)
         }
-    }
-    slot.filter(|pool| pool.workers.load(Ordering::Relaxed) > 0)
+    };
+    (pool.started.load(Ordering::Relaxed) > 0).then_some(pool)
 }
 
 /// Run `task` for every chunk, in parallel when the pool is free.

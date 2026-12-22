@@ -79,6 +79,9 @@ pub(crate) const HEX_LOOKUP: [u8; 256] = {
 /// Algorithm selection constants stored in `CURRENT_ALGO`.
 /// Not every value exists on every target; `cfg` keeps unsupported SIMD code
 /// out of the build and each dispatcher still verifies runtime CPU features.
+/// `ALGO_AUTO` stands for a choice not made yet and is never returned by
+/// [`current_algo`].
+pub(crate) const ALGO_AUTO: u8 = u8::MAX;
 pub(crate) const ALGO_CLASSIC: u8 = 0;
 pub(crate) const ALGO_NATIVE: u8 = 1;
 #[cfg(target_arch = "x86_64")]
@@ -98,10 +101,50 @@ pub(crate) const SCALAR_THRESHOLD: usize = 16; // Below this, scalar may beat SI
 #[allow(dead_code)]
 pub(crate) const SSE_THRESHOLD: usize = 64; // Use SSE for medium strings
 
-/// Current algorithm selection shared by Rust and Python entry points.
-/// Relaxed ordering is enough: this is a best-effort performance knob, and all
-/// implementations produce identical results.
-pub(crate) static CURRENT_ALGO: AtomicU8 = AtomicU8::new(ALGO_NATIVE);
+/// Current algorithm selection shared by Rust and Python entry points; read it
+/// with [`current_algo`]. Relaxed ordering is enough: this is a best-effort
+/// performance knob, and all implementations produce identical results.
+pub(crate) static CURRENT_ALGO: AtomicU8 = AtomicU8::new(ALGO_AUTO);
+
+/// The selected algorithm. Unless `set_algorithm` was called, the first use
+/// picks the best one for this CPU.
+#[inline(always)]
+pub(crate) fn current_algo() -> u8 {
+    match CURRENT_ALGO.load(Ordering::Relaxed) {
+        ALGO_AUTO => resolve_auto(),
+        algo => algo,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_auto() -> u8 {
+    let best = best_algo();
+    // Keep a choice `set_algorithm` made in the meantime.
+    CURRENT_ALGO
+        .compare_exchange(ALGO_AUTO, best, Ordering::Relaxed, Ordering::Relaxed)
+        .map_or_else(|chosen| chosen, |_| best)
+}
+
+/// The fastest algorithm this CPU supports.
+pub(crate) fn best_algo() -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_bitalg() {
+            return ALGO_AVX512;
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt") {
+            return ALGO_AVX2;
+        }
+        if is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("popcnt") {
+            return ALGO_SSE41;
+        }
+    }
+    // On AArch64 the native byte loop, which LLVM vectorizes, beats the
+    // hand-written NEON one on short inputs. Hex strings and array scans use
+    // NEON under `native` too.
+    ALGO_NATIVE
+}
 
 pub(crate) type BytesKernel = fn(&[u8], &[u8], i64) -> u64;
 
@@ -187,7 +230,7 @@ fn select_bytes_kernel_for_algo(algo: u8) -> BytesKernel {
 
 #[inline]
 pub(crate) fn select_bytes_kernel_for_width(width: usize) -> BytesKernel {
-    let algo = CURRENT_ALGO.load(Ordering::Relaxed);
+    let algo = current_algo();
     if algo == ALGO_NATIVE && width == 16 {
         return hamming_distance_bytes_native_16;
     }
@@ -201,7 +244,7 @@ pub(crate) fn select_bytes_kernel_for_width(width: usize) -> BytesKernel {
 /// `u64::MAX` sentinel as soon as they know the distance exceeds the cutoff.
 #[inline(always)]
 pub(crate) fn hamming_distance_bytes_dispatch(a: &[u8], b: &[u8], max_dist: i64) -> u64 {
-    let algo = CURRENT_ALGO.load(Ordering::Relaxed);
+    let algo = current_algo();
 
     match algo {
         ALGO_CLASSIC => classic::hamming_distance_bytes_classic(a, b, max_dist),
@@ -258,7 +301,7 @@ pub(crate) fn hamming_distance_bytes_dispatch(a: &[u8], b: &[u8], max_dist: i64)
 pub(crate) fn hamming_distance_string_dispatch(a: &[u8], b: &[u8]) -> Result<u64, &'static str> {
     #[cfg(target_arch = "x86_64")]
     {
-        let algo = CURRENT_ALGO.load(Ordering::Relaxed);
+        let algo = current_algo();
         // Try widest vectors first. `ALGO_NATIVE` acts as auto-dispatch for
         // hex strings because vectorized parsing is usually the main win.
         if (algo == ALGO_AVX512 || algo == ALGO_NATIVE) && has_avx512_bitalg() {
@@ -283,7 +326,7 @@ pub(crate) fn hamming_distance_string_dispatch(a: &[u8], b: &[u8]) -> Result<u64
 
     #[cfg(target_arch = "aarch64")]
     {
-        let algo = CURRENT_ALGO.load(Ordering::Relaxed);
+        let algo = current_algo();
         // NEON parses 16 hex chars per table lookup and counts the nibble XOR
         // directly, validating once per call.
         if algo == ALGO_NEON || algo == ALGO_NATIVE {
@@ -305,7 +348,7 @@ pub(crate) fn hamming_distance_string_dispatch_with_max(
     b: &[u8],
     max_dist: u64,
 ) -> Result<u64, &'static str> {
-    let distance = if a.len() >= 128 && max_dist < 128 {
+    let distance = if a.len() >= 128 && max_dist < 128 && hex::has_fast_validator() {
         // A tight limit usually fails within the first 64 digits. The rest
         // still needs validation, but not XOR, popcount or reduction.
         let prefix = hamming_distance_string_dispatch(&a[..64], &b[..64])?;

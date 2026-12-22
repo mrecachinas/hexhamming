@@ -134,6 +134,8 @@ def main():
             h.set_algo(algo)
             h.hamming_distance_string(hex_pairs[64][0][0], hex_pairs[64][0][1])
             h.hamming_distance_bytes(*byte_pairs[64][0])
+        # The next round must train the code users run by default.
+        h.set_algo("auto")
         for bad in (("zz", "00"), ("0" * 70, "0" * 69 + "g"), ("ab", "abc")):
             try:
                 h.hamming_distance_string(*bad)

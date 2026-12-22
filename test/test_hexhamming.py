@@ -1,5 +1,7 @@
 import inspect
+import os
 import random
+import sys
 from platform import machine, python_implementation
 
 import pytest
@@ -545,6 +547,14 @@ def test_fixed_width_array_apis_randomized_oracle(width):
         assert check_bytes_arrays_all_within_dist(array, needle, max_dist) == expected
 
 
+# PyPy's JIT sometimes crashes in a forked child on macOS, whatever the child runs.
+needs_fork = pytest.mark.skipif(
+    not hasattr(os, "fork")
+    or (sys.platform == "darwin" and python_implementation() == "PyPy"),
+    reason="needs a working os.fork",
+)
+
+
 def _planted_scan_catalog(width=16, count=200_000, at=123_456):
     rng = random.Random(3)
     records = bytearray(rng.randbytes(width * count))
@@ -553,11 +563,10 @@ def _planted_scan_catalog(width=16, count=200_000, at=123_456):
     return bytes(records), query, at
 
 
-@pytest.mark.skipif(not hasattr(__import__("os"), "fork"), reason="needs os.fork")
+@needs_fork
 def test_parallel_scans_work_in_a_forked_child():
     """A forked child has no copy of the parent's scan workers; it must start
     its own pool (or scan serially) instead of waiting on them."""
-    import os
     import signal
     import warnings
 
@@ -580,12 +589,44 @@ def test_parallel_scans_work_in_a_forked_child():
     assert os.WEXITSTATUS(status) == 0
 
 
+@needs_fork
+def test_fork_while_another_thread_starts_the_pool():
+    """The child must not inherit a lock held by the thread starting the pool: that
+    thread does not exist there, so the child's first parallel scan would hang."""
+    import signal
+    import threading
+    import warnings
+
+    records, query, at = _planted_scan_catalog()
+
+    def scan():
+        return check_bytes_arrays_first_within_dist(records, query, 0) == at
+
+    def fork(body):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            signal.alarm(30)
+            os._exit(0 if body() else 1)
+        return os.waitpid(pid, 0)[1] == 0
+
+    def fork_during_first_scan():
+        # This child has no pool of its own yet, whatever ran in the parent.
+        starter = threading.Thread(target=scan)
+        starter.start()
+        ok = fork(scan)
+        starter.join()
+        return ok
+
+    # Several rounds, since the fork has to land while the pool is starting.
+    assert all(fork(fork_during_first_scan) for _ in range(10))
+
+
 @pytest.mark.parametrize("threads", ("1", "3"))
 def test_num_threads_environment_variable(threads):
     """HEXHAMMING_NUM_THREADS sizes the scan pool; results never depend on it."""
-    import os
     import subprocess
-    import sys
 
     code = (
         "import random, hexhamming as h\n"
@@ -975,7 +1016,7 @@ def test_i64_limits_and_large_mutable_inputs():
 
 def test_set_algo_valid_returns_empty():
     """set_algo returns empty string for valid algorithms."""
-    for algo in ("classic", "native"):
+    for algo in ("auto", "classic", "native"):
         assert set_algo(algo) == ""
 
 
@@ -1240,31 +1281,17 @@ def test_check_hexstrings_within_dist_long_random_correctness():
         assert check_hexstrings_within_dist(a, b, 0) is (full_dist == 0)
 
 
-@pytest.mark.skipif(
-    python_implementation() == "PyPy",
-    reason="PyPy's C-extension calls alone take about as long as this threshold",
-)
-def test_check_hexstrings_within_dist_long_random_fast():
-    """1024-char random strings with tight max_dist: must be fast (<0.15 us)."""
+def test_check_hexstrings_within_dist_tight_limit_is_fast():
+    """A limit crossed early saves counting the rest, so it must not cost more
+    than the exact distance. Compared with that rather than with a fixed time,
+    which depends on the machine."""
     import secrets
-    import time
+    import timeit
 
-    a = secrets.token_hex(512)
-    c = secrets.token_hex(512)
-    n = 10000
-    # Warm up
-    for _ in range(5):
-        check_hexstrings_within_dist(a, c, 100)
-    # Best of several rounds: shared CI runners are noisy, and a regression
-    # slows every round while interference only slows some.
-    rounds = []
-    for _ in range(7):
-        t0 = time.perf_counter()
-        for _ in range(n):
-            check_hexstrings_within_dist(a, c, 100)
-        rounds.append((time.perf_counter() - t0) / n * 1e6)
-    elapsed_us = min(rounds)
-    # Target: < 0.15 us (baseline was 0.095 us, regressed to ~0.19 us)
-    assert elapsed_us < 0.15, (
-        f"random+tight took {elapsed_us:.3f} us, expected < 0.15 us"
-    )
+    a, b = secrets.token_hex(512), secrets.token_hex(512)
+    tight = timeit.Timer(lambda: check_hexstrings_within_dist(a, b, 100))
+    exact = timeit.Timer(lambda: hamming_distance_string(a, b))
+    # Best of alternating rounds: interference only slows some of them.
+    rounds = [(tight.timeit(2000), exact.timeit(2000)) for _ in range(15)]
+    best_tight, best_exact = map(min, zip(*rounds))
+    assert best_tight < 1.5 * best_exact

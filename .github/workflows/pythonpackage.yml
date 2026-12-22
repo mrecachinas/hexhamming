@@ -101,7 +101,9 @@ jobs:
 
   x86-emulated:
     name: x86 tests under Intel SDE (${{ matrix.cpu }})
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04's dynamic loader uses AVX, which the Nehalem model rejects
+    # before any test starts.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -162,13 +164,15 @@ jobs:
         run: cargo test --no-default-features --release
 
       - name: Python tests
-        # Emulation makes wall-clock assertions meaningless, so skip the one
-        # timing test along with the benchmarks, and SDE cannot follow the
-        # execve of the test that runs Python in a subprocess.
+        # Emulation makes timings meaningless, so skip the one timing test along
+        # with the benchmarks. SDE cannot follow the execve of the test that
+        # runs Python in a subprocess, and is too slow for the one that forks
+        # over and over.
         run: >-
           sde64 -${{ matrix.cpu }} -- python -m pytest -q -p no:cacheprovider test/
-          -k "not bench and not test_check_hexstrings_within_dist_long_random_fast
-          and not test_num_threads_environment_variable"
+          -k "not bench and not test_check_hexstrings_within_dist_tight_limit_is_fast
+          and not test_num_threads_environment_variable
+          and not test_fork_while_another_thread_starts_the_pool"
 
   build-and-test:
     name: Testing on ${{ matrix.os }} with Python ${{ matrix.python-version }}

@@ -7,7 +7,7 @@
 .. _Pip: https://badge.fury.io/py/hexhamming
 
 .. |Prs| image:: https://img.shields.io/badge/PRs-welcome-brightgreen.svg
-.. _Prs: .github/CONTRIBUTING.md#pull-requests
+.. _Prs: https://github.com/mrecachinas/hexhamming/pulls
 
 .. |Github| image:: https://github.com/mrecachinas/hexhamming/workflows/build/badge.svg
 .. _Github: https://github.com/mrecachinas/hexhamming/actions
@@ -84,12 +84,12 @@ or to install from source (requires Rust toolchain)
     cd hexhamming
     pip install .
 
-If you want to contribute to hexhamming, you should install the dev
-dependencies
+If you want to contribute to hexhamming, install it from a checkout along with
+the dev dependencies (``--group`` needs pip 25.1 or newer)
 
 ::
 
-    pip install -r requirements-dev.txt
+    pip install . --group dev
 
 and make sure the tests pass with
 

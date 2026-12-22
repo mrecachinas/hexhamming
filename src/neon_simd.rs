@@ -489,30 +489,33 @@ unsafe fn hex_parse_tagged(chars: uint8x16_t, table: uint8x16x4_t) -> uint8x16_t
     vqtbl4q_u8(table, vsubq_u8(chars, vdupq_n_u8(b'0')))
 }
 
+/// Whether both strings, at least 16 characters long, are valid hex.
 #[cfg(any(feature = "python", test))]
 #[inline]
-pub(crate) unsafe fn validate_pair(a: &[u8], b: &[u8]) -> Result<(), &'static str> {
+pub(crate) unsafe fn is_valid_pair(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    debug_assert!(b.len() == len && len >= 16);
     let table = vld1q_u8_x4(HEX_TAGGED.as_ptr());
-    let mut valid = vdupq_n_u8(0xff);
+    let tags = |i: usize| {
+        vandq_u8(
+            hex_parse_tagged(vld1q_u8(a.as_ptr().add(i)), table),
+            hex_parse_tagged(vld1q_u8(b.as_ptr().add(i)), table),
+        )
+    };
+    // The last chunk may overlap the one before.
+    let mut valid = tags(len - 16);
     let mut i = 0;
-    while i + 64 <= a.len() {
-        for _ in 0..4 {
-            let left = hex_parse_tagged(vld1q_u8(a.as_ptr().add(i)), table);
-            let right = hex_parse_tagged(vld1q_u8(b.as_ptr().add(i)), table);
-            valid = vandq_u8(valid, vandq_u8(left, right));
-            i += 16;
-        }
+    while i + 64 <= len {
+        let lo = vandq_u8(tags(i), tags(i + 16));
+        let hi = vandq_u8(tags(i + 32), tags(i + 48));
+        valid = vandq_u8(valid, vandq_u8(lo, hi));
+        i += 64;
     }
-    while i + 16 <= a.len() {
-        let left = hex_parse_tagged(vld1q_u8(a.as_ptr().add(i)), table);
-        let right = hex_parse_tagged(vld1q_u8(b.as_ptr().add(i)), table);
-        valid = vandq_u8(valid, vandq_u8(left, right));
+    while i + 16 <= len {
+        valid = vandq_u8(valid, tags(i));
         i += 16;
     }
-    if vminvq_u8(valid) < HEX_TAG {
-        return Err("hex string contains invalid char");
-    }
-    crate::hex::validate_scalar(&a[i..], &b[i..])
+    vminvq_u8(valid) >= HEX_TAG
 }
 
 /// Hex-string hamming distance using a tagged table parse.
