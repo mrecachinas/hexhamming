@@ -125,6 +125,15 @@ def test_fixed_width_array_scan_matrix_bench(benchmark, width, scenario, operati
     benchmark(operation, big, needle, max_dist)
 
 
+@pytest.mark.benchmark(group="scan_widths")
+@pytest.mark.parametrize("nearest", (False, True), ids=("within_10", "nearest"))
+@pytest.mark.parametrize("width", (8, 20, 32, 48, 64, 128))
+def test_scan_widths_bench(benchmark, width, nearest):
+    big, needle, _ = fixed_width_array_case(width, "random_no_match")
+    max_dist = 8 * width if nearest else 10
+    benchmark(check_bytes_arrays_best_within_dist, big, needle, max_dist)
+
+
 @pytest.mark.benchmark(group="indexed_catalog")
 @pytest.mark.parametrize("shared", [0, 8, 32], ids=["random", "prefix", "identical"])
 def test_indexed_distribution_bench(benchmark, shared):

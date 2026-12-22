@@ -136,10 +136,10 @@ fn x86_pairwise_avx2_enabled() -> bool {
 fn write_pairwise_avx2(a: &[u8], b: &[u8], element_size: usize, out: &mut [u8]) {
     unsafe {
         match element_size {
-            8 => crate::x86_simd::pairwise_avx2_fixed::<8>(a, b, out),
-            16 => crate::x86_simd::pairwise_avx2_fixed::<16>(a, b, out),
-            32 => crate::x86_simd::pairwise_avx2_fixed::<32>(a, b, out),
-            64 => crate::x86_simd::pairwise_avx2_fixed::<64>(a, b, out),
+            8 => crate::x86_block::pairwise_avx2_fixed::<8>(a, b, out),
+            16 => crate::x86_block::pairwise_avx2_fixed::<16>(a, b, out),
+            32 => crate::x86_block::pairwise_avx2_fixed::<32>(a, b, out),
+            64 => crate::x86_block::pairwise_avx2_fixed::<64>(a, b, out),
             _ => unreachable!(),
         }
     }
@@ -254,7 +254,7 @@ where
 {
     let (query_count, kernel, scanner) = resolve_multi_scan(catalog, queries, query_width)?;
     let (threshold, budget) = tuning.unwrap_or_else(|| {
-        let threshold = crate::api::parallel_threshold(scanner.is_some());
+        let threshold = crate::api::parallel_threshold(query_width, max_dist, scanner.is_some());
         (threshold, threshold / EARLY_EXIT_PREFIX_SHARE)
     });
     let prefix = stopped.map(|stop| (budget, stop));
@@ -439,26 +439,8 @@ fn visit_matches(
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(backend) = backend {
-        macro_rules! scan {
-            ($width:literal) => {
-                // SAFETY: block_backend checked the CPU features, and the
-                // match below selects the actual query width.
-                unsafe {
-                    if backend == crate::ALGO_AVX512 {
-                        crate::x86_simd::scan_all_avx512::<$width>(records, query, max_dist, emit)
-                    } else {
-                        crate::x86_simd::array_all_avx2::<$width>(records, query, max_dist, emit)
-                    }
-                }
-            };
-        }
-        return match query.len() {
-            8 => scan!(8),
-            16 => scan!(16),
-            32 => scan!(32),
-            64 => scan!(64),
-            _ => unreachable!(),
-        };
+        // SAFETY: `block_backend` checked the CPU features and the width.
+        return unsafe { crate::x86_block::visit_matches(backend, records, query, max_dist, emit) };
     }
     let kernel = select_bytes_kernel_for_width(query.len());
     for (i, record) in records.chunks_exact(query.len()).enumerate() {
@@ -480,46 +462,53 @@ pub(crate) fn compact_matches(
 ) {
     let width = query.len();
     let backend = crate::api::block_backend(width);
-    let threshold = crate::api::parallel_threshold(backend.is_some());
-    if records.len() >= threshold && max_dist >= 0 && max_dist < (width * 8) as i64 {
-        let count = records.len() / width;
-        let prefix = (4096 / width).max(1).min(count);
-        let (head, rest) = records.split_at(prefix * width);
-        let mut hits = 0;
-        visit_matches(head, query, max_dist, backend, |d, i| {
-            hits += 1;
-            emit(d as u16, i as u32);
-        });
-        if hits * 16 <= prefix {
-            if let Some(plan) = par::split(count - prefix, width, threshold) {
-                let chunks = par::map_chunks(plan.chunks, |chunk| {
-                    let (start, end) = plan.range(chunk, count - prefix);
-                    let mut matches = Vec::new();
-                    visit_matches(
-                        &rest[start * width..end * width],
-                        query,
-                        max_dist,
-                        backend,
-                        |d, i| {
-                            matches.push((d as u16, (prefix + start + i) as u32));
-                        },
-                    );
-                    matches
-                });
-                for (d, i) in chunks.into_iter().flatten() {
-                    emit(d, i);
-                }
-                return;
-            }
-        }
-        visit_matches(rest, query, max_dist, backend, |d, i| {
-            emit(d as u16, (prefix + i) as u32)
-        });
-    } else {
+    // Each scanner is compiled once per closure type, so there is only this one.
+    let mut hits = 0;
+    let mut visit = |records: &[u8], base: usize| {
         visit_matches(records, query, max_dist, backend, |d, i| {
-            emit(d as u16, i as u32)
+            hits += 1;
+            emit(d as u16, (base + i) as u32);
         });
+        hits
+    };
+
+    let threshold = crate::api::parallel_threshold(width, max_dist, backend.is_some());
+    if records.len() < threshold || max_dist < 0 || max_dist >= (width * 8) as i64 {
+        visit(records, 0);
+        return;
     }
+    let count = records.len() / width;
+    let prefix = (4096 / width).max(1).min(count);
+    let (head, rest) = records.split_at(prefix * width);
+    if visit(head, 0) * 16 <= prefix {
+        if let Some(plan) = par::split(count - prefix, width, threshold) {
+            let chunks = par::map_chunks(plan.chunks, |chunk| {
+                let (start, end) = plan.range(chunk, count - prefix);
+                let records = &rest[start * width..end * width];
+                compact_chunk(records, query, max_dist, backend, prefix + start)
+            });
+            for (d, i) in chunks.into_iter().flatten() {
+                emit(d, i);
+            }
+            return;
+        }
+    }
+    visit(rest, prefix);
+}
+
+/// The matches in `records`, the first of which has index `base`.
+fn compact_chunk(
+    records: &[u8],
+    query: &[u8],
+    max_dist: i64,
+    backend: Option<u8>,
+    base: usize,
+) -> Vec<(u16, u32)> {
+    let mut matches = Vec::new();
+    visit_matches(records, query, max_dist, backend, |d, i| {
+        matches.push((d as u16, (base + i) as u32))
+    });
+    matches
 }
 
 /// Dense-transport variant of [`bytes_array_all_within_dist`]: returns matched

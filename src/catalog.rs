@@ -54,7 +54,8 @@ const MAX_PARALLEL_SPEEDUP: f64 = 4.0;
 fn linear_scan_ns(n: usize, width: usize) -> f64 {
     let bytes = n.saturating_mul(width);
     let serial = (n as f64 * SCAN_NS_PER_RECORD).max(bytes as f64 * SCAN_NS_PER_BYTE);
-    let threshold = crate::api::parallel_threshold(select_array_scanner_for_width(width).is_some());
+    let has_scanner = select_array_scanner_for_width(width).is_some();
+    let threshold = crate::api::parallel_threshold(width, -1, has_scanner);
     if bytes >= threshold {
         serial / (bytes as f64 / PARALLEL_SPEEDUP_BYTES).clamp(1.0, MAX_PARALLEL_SPEEDUP)
     } else {
@@ -495,7 +496,7 @@ impl Catalog {
         let count = queries.len() / self.width;
         let query = |q: usize| &queries[q * self.width..(q + 1) * self.width];
         let bytes_equivalent = (query_ns / SCAN_NS_PER_BYTE) as usize;
-        let threshold = crate::api::parallel_threshold(true);
+        let threshold = crate::api::BLOCK_PAR_THRESHOLD_BYTES;
         let Some(plan) = par::plan_items(count, bytes_equivalent, threshold) else {
             return (0..count).map(|q| f(query(q))).collect();
         };

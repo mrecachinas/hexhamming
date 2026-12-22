@@ -366,12 +366,12 @@ array best [100000×128, exact match at 100]        158
 array all [100000×128, parallel]                22,660
 ===========================================  =========
 
-Block scanners compare 16 records at a time, so a match on the very first
-record costs a whole block (~5 ns) instead of one comparison; every later
+Array scanners compare a block of records at a time, so a match on the very
+first record costs a whole block (~5 ns) instead of one comparison; every later
 position is several times faster. On AArch64, LLVM's auto-vectorized native
-byte loop is faster than a hand-written NEON byte kernel for these sizes.
-Large array scans are split into chunks that a small built-in thread pool
-claims dynamically.
+byte loop is as fast as hand-written NEON up to 64 bytes. Longer inputs use a
+NEON kernel, which takes half as long for 1 KiB. Large array scans are split
+into chunks that a small built-in thread pool claims dynamically.
 
 Fixed-width array matrix, 1024 records, deterministic random no-match and
 exact-midpoint cases:
@@ -437,6 +437,24 @@ exact midpoint / best           150.4         261.0
 exact midpoint / all            273.8         480.0
 =======================  ============  ============
 
+Records can have any width. If they are longer than 16 bytes and ``max_dist`` is
+at most 48, their first 16 bytes usually rule them out, so that such scans cost
+much the same for any width. ``best_within_dist`` over 1024 random records on an
+Apple M1 Max:
+
+============  ===================  ============
+Record width  within 10 bits (ns)  nearest (ns)
+============  ===================  ============
+4 bytes                     473.1         488.2
+8 bytes                     209.5         236.6
+16 bytes                    332.4         361.7
+20 bytes                    352.8         756.9
+32 bytes                    348.4         656.4
+48 bytes                    351.7         910.3
+64 bytes                    386.0       1,218.3
+128 bytes                   528.8       3,457.3
+============  ===================  ============
+
 For random inputs, the direct APIs also avoid the temporary big integers used
 by an equivalent standard-library implementation:
 
@@ -459,9 +477,10 @@ array scans. Strings use a zero-copy detached path from 4 KiB. Other buffer
 inputs stay attached on standard Python and are copied on free-threaded
 Python. Do not mutate a buffer through another alias or native thread while
 it is being read or copied. Array scans run on
-a built-in thread pool from 512 KiB for widths with a block scanner
-(8/16/32/64 bytes) and from 64 KiB for other widths, the measured crossovers
-on this machine. Set ``HEXHAMMING_NUM_THREADS`` to limit the pool (``1``
+a built-in thread pool once they take long enough for that to pay off: from
+512 KiB of 16-byte records, less of shorter ones (128 KiB of 4 bytes), and more
+of longer ones if ``max_dist`` is tight enough to make them cheap (800 KiB of 64
+bytes). Set ``HEXHAMMING_NUM_THREADS`` to limit the pool (``1``
 disables it). The ``first`` and ``best`` variants scan a short prefix serially
 and stop early, so a match near the start is much faster than one near the
 end; batches of them likewise start serially and only spread across threads

@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 // onto the same dispatch functions used by Rust callers.
 mod api;
 mod batch;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod block;
 mod catalog;
 mod classic;
 mod hex;
@@ -39,6 +41,8 @@ mod python;
 mod raw_python;
 #[cfg(test)]
 mod tests;
+#[cfg(target_arch = "x86_64")]
+mod x86_block;
 #[cfg(target_arch = "x86_64")]
 mod x86_simd;
 
@@ -140,9 +144,9 @@ pub(crate) fn best_algo() -> u8 {
             return ALGO_SSE41;
         }
     }
-    // On AArch64 the native byte loop, which LLVM vectorizes, beats the
-    // hand-written NEON one on short inputs. Hex strings and array scans use
-    // NEON under `native` too.
+    #[cfg(target_arch = "aarch64")]
+    return ALGO_NEON;
+    #[cfg(not(target_arch = "aarch64"))]
     ALGO_NATIVE
 }
 
@@ -180,9 +184,15 @@ fn hamming_distance_bytes_sse(a: &[u8], b: &[u8], max_dist: i64) -> u64 {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline]
+#[inline(always)]
 fn hamming_distance_bytes_neon(a: &[u8], b: &[u8], max_dist: i64) -> u64 {
-    unsafe { neon_simd::hamming_distance_bytes_neon(a, b, max_dist) }
+    // LLVM vectorizes the native loop, which is at least as good for a few
+    // vectors.
+    if a.len() <= 64 {
+        native::hamming_distance_bytes_native(a, b, max_dist)
+    } else {
+        neon_block::long_distance(a, b, max_dist)
+    }
 }
 
 /// Resolve the byte-distance backend once for callers that perform many
@@ -231,7 +241,11 @@ fn select_bytes_kernel_for_algo(algo: u8) -> BytesKernel {
 #[inline]
 pub(crate) fn select_bytes_kernel_for_width(width: usize) -> BytesKernel {
     let algo = current_algo();
-    if algo == ALGO_NATIVE && width == 16 {
+    #[cfg(target_arch = "aarch64")]
+    let native = matches!(algo, ALGO_NATIVE | ALGO_NEON);
+    #[cfg(not(target_arch = "aarch64"))]
+    let native = algo == ALGO_NATIVE;
+    if native && width == 16 {
         return hamming_distance_bytes_native_16;
     }
     select_bytes_kernel_for_algo(algo)
@@ -283,9 +297,8 @@ pub(crate) fn hamming_distance_bytes_dispatch(a: &[u8], b: &[u8], max_dist: i64)
             }
         }
 
-        // On ARM64, NEON counts set bits directly with vcntq_u8 after XORing.
         #[cfg(target_arch = "aarch64")]
-        ALGO_NEON => unsafe { neon_simd::hamming_distance_bytes_neon(a, b, max_dist) },
+        ALGO_NEON => hamming_distance_bytes_neon(a, b, max_dist),
 
         _ => native::hamming_distance_bytes_native(a, b, max_dist),
     }

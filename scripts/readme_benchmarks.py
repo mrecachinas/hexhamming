@@ -313,6 +313,24 @@ def section_large():
     return "large", ("Catalog", "first (ns)", "best (ns)", "all (ns)"), rows
 
 
+def section_widths():
+    rows = []
+    for width in (4, 8, 16, 20, 32, 48, 64, 128):
+        records, query = planted(width, 1024, None)
+        rows.append(
+            (
+                f"{width} bytes",
+                lambda r=records, q=query: h.check_bytes_arrays_best_within_dist(
+                    r, q, 10
+                ),
+                lambda r=records, q=query: h.check_bytes_arrays_best_within_dist(
+                    r, q, 8 * len(q)
+                ),
+            )
+        )
+    return "widths", ("Record width", "within 10 bits (ns)", "nearest (ns)"), rows
+
+
 def section_catalog():
     rows = []
     for width, radii in ((8, (2, 8, 12)), (32, (8, 32))):
@@ -344,6 +362,7 @@ SECTIONS = [
     section_many,
     section_dense,
     section_large,
+    section_widths,
     section_catalog,
 ]
 

@@ -11,14 +11,16 @@ use crate::par;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Scans of at least this many bytes are split across threads when each record
-/// costs a kernel call (widths without a block scanner). Measured on an Apple
-/// M4 Max with the scan pool: 20-byte records are 2.0-3.5x faster at 128 KiB
-/// and ~3x at 256 KiB.
-pub(crate) const PAR_THRESHOLD_BYTES: usize = 64 * 1024;
-/// Block scanners are cheaper per byte, so they need a larger scan before
-/// splitting pays off: 16- and 64-byte records are 0.8x at 256 KiB, 1.4-1.7x
-/// at 512 KiB and 2.5x at 1 MiB.
-pub(crate) const FIXED_WIDTH_PAR_THRESHOLD_BYTES: usize = 512 * 1024;
+/// costs a kernel call (no array scanner). Measured on an Apple M4 Max with the
+/// scan pool: 20-byte records are 2.0-3.5x faster at 128 KiB and ~3x at 256 KiB.
+const PAR_THRESHOLD_BYTES: usize = 64 * 1024;
+/// The same for 16-byte records and an array scanner, which needs a larger scan
+/// before splitting pays off: they are 0.8x at 256 KiB, 1.4-1.7x at 512 KiB and
+/// 2.5x at 1 MiB. See [`scan_cost`] for others.
+pub(crate) const BLOCK_PAR_THRESHOLD_BYTES: usize = 512 * 1024;
+/// Largest limit at which a record's first 16 bytes usually settle that it is
+/// too far. Of those 128 bits, unrelated records differ in 64, give or take 6.
+pub(crate) const NEAR_LIMIT: u64 = 48;
 /// `first` and `best` scan a serial prefix before going parallel, so early
 /// matches (and early exact matches for `best`) never pay for waking workers.
 /// It is 1/64 of the scan, clamped to 16-256 KiB, which keeps its cost on scans
@@ -38,9 +40,11 @@ pub(crate) struct ArrayScanner {
     pub(crate) all: ArrayAllScanner,
 }
 
+/// The algorithm whose array scanners to use for records of `width` bytes, if
+/// the selected one has any that this CPU supports.
 #[inline]
 pub(crate) fn block_backend(width: usize) -> Option<u8> {
-    if !matches!(width, 8 | 16 | 32 | 64) {
+    if width == 0 {
         return None;
     }
     let algo = current_algo();
@@ -51,12 +55,14 @@ pub(crate) fn block_backend(width: usize) -> Option<u8> {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("popcnt") {
         if matches!(algo, ALGO_NATIVE | ALGO_AVX512)
+            && crate::x86_block::has_avx512_scanner(width)
             && is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512vpopcntdq")
         {
             return Some(ALGO_AVX512);
         }
-        if matches!(algo, ALGO_NATIVE | ALGO_AVX2) && is_x86_feature_detected!("avx2") {
+        if matches!(algo, ALGO_NATIVE | ALGO_AVX2 | ALGO_AVX512) && is_x86_feature_detected!("avx2")
+        {
             return Some(ALGO_AVX2);
         }
     }
@@ -68,84 +74,12 @@ pub(crate) fn select_array_scanner_for_width(width: usize) -> Option<ArrayScanne
     let backend = block_backend(width)?;
     #[cfg(target_arch = "aarch64")]
     if backend == ALGO_NEON {
-        return match width {
-            8 => Some(ArrayScanner {
-                first: crate::neon_block::array_first_8,
-                best: crate::neon_block::array_best_8,
-                all: crate::neon_block::array_all_8,
-            }),
-            16 => Some(ArrayScanner {
-                first: crate::neon_block::array_first_16,
-                best: crate::neon_block::array_best_16,
-                all: crate::neon_block::array_all_16,
-            }),
-            32 => Some(ArrayScanner {
-                first: crate::neon_block::array_first_32,
-                best: crate::neon_block::array_best_32,
-                all: crate::neon_block::array_all_32,
-            }),
-            64 => Some(ArrayScanner {
-                first: crate::neon_block::array_first_64,
-                best: crate::neon_block::array_best_64,
-                all: crate::neon_block::array_all_64,
-            }),
-            _ => None,
-        };
+        return Some(crate::neon_block::scanner(width));
     }
-
+    // SAFETY: `block_backend` checked the CPU features and the width.
     #[cfg(target_arch = "x86_64")]
-    {
-        if backend == ALGO_AVX512 {
-            return match width {
-                8 => Some(ArrayScanner {
-                    first: crate::x86_simd::array_first_avx512_8_dispatch,
-                    best: crate::x86_simd::array_best_avx512_8_dispatch,
-                    all: crate::x86_simd::array_all_avx512_8_dispatch,
-                }),
-                16 => Some(ArrayScanner {
-                    first: crate::x86_simd::array_first_avx512_16_dispatch,
-                    best: crate::x86_simd::array_best_avx512_16_dispatch,
-                    all: crate::x86_simd::array_all_avx512_16_dispatch,
-                }),
-                32 => Some(ArrayScanner {
-                    first: crate::x86_simd::array_first_avx512_32_dispatch,
-                    best: crate::x86_simd::array_best_avx512_32_dispatch,
-                    all: crate::x86_simd::array_all_avx512_32_dispatch,
-                }),
-                64 => Some(ArrayScanner {
-                    first: crate::x86_simd::array_first_avx512_64_dispatch,
-                    best: crate::x86_simd::array_best_avx512_64_dispatch,
-                    all: crate::x86_simd::array_all_avx512_64_dispatch,
-                }),
-                _ => None,
-            };
-        }
-        if backend == ALGO_AVX2 {
-            return match width {
-                8 => Some(ArrayScanner {
-                    first: crate::x86_simd::array_first_avx2_8_dispatch,
-                    best: crate::x86_simd::array_best_avx2_8_dispatch,
-                    all: crate::x86_simd::array_all_avx2_8_dispatch,
-                }),
-                16 => Some(ArrayScanner {
-                    first: crate::x86_simd::array_first_avx2_16_dispatch,
-                    best: crate::x86_simd::array_best_avx2_16_dispatch,
-                    all: crate::x86_simd::array_all_avx2_16_dispatch,
-                }),
-                32 => Some(ArrayScanner {
-                    first: crate::x86_simd::array_first_avx2_32_dispatch,
-                    best: crate::x86_simd::array_best_avx2_32_dispatch,
-                    all: crate::x86_simd::array_all_avx2_32_dispatch,
-                }),
-                64 => Some(ArrayScanner {
-                    first: crate::x86_simd::array_first_avx2_64_dispatch,
-                    best: crate::x86_simd::array_best_avx2_64_dispatch,
-                    all: crate::x86_simd::array_all_avx2_64_dispatch,
-                }),
-                _ => None,
-            };
-        }
-    }
+    return Some(unsafe { crate::x86_block::scanner(backend, width) });
+    #[cfg(not(target_arch = "x86_64"))]
     None
 }
 
@@ -194,7 +128,7 @@ impl<'a> Scan<'a> {
     /// Scan size, in bytes, from which splitting across threads pays off.
     #[inline]
     pub(crate) fn parallel_threshold(&self) -> usize {
-        parallel_threshold(self.scanner.is_some())
+        parallel_threshold(self.width(), self.max_dist, self.scanner.is_some())
     }
 
     #[inline]
@@ -334,13 +268,29 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// What an array scanner spends on a record, as a number of bytes of 16-byte
+/// records: about as much for any width as for the 16-byte pieces that cover it,
+/// or just the first of them if the limit is tight enough for that to rule out
+/// nearly all records.
 #[inline]
-pub(crate) fn parallel_threshold(has_block_scanner: bool) -> usize {
-    if has_block_scanner {
-        FIXED_WIDTH_PAR_THRESHOLD_BYTES
-    } else {
-        PAR_THRESHOLD_BYTES
+pub(crate) fn scan_cost(width: usize, max_dist: i64) -> usize {
+    match width {
+        8 => 8,
+        17.. if (0..=NEAR_LIMIT as i64).contains(&max_dist) => 16,
+        _ => width.next_multiple_of(16),
     }
+}
+
+/// Scan size, in bytes, from which splitting across threads pays off.
+#[inline]
+pub(crate) fn parallel_threshold(width: usize, max_dist: i64, has_scanner: bool) -> usize {
+    if !has_scanner {
+        return PAR_THRESHOLD_BYTES;
+    }
+    // Scans this large don't fit in the L1 cache, and loading a cache line takes
+    // about 2.5 times as long as comparing 16 bytes, however little of it is used.
+    let cost = scan_cost(width, max_dist).max(width.min(64) * 5 / 8);
+    BLOCK_PAR_THRESHOLD_BYTES.saturating_mul(width) / cost
 }
 
 #[inline]
@@ -739,7 +689,7 @@ mod tests {
     // exercised across chunk boundaries.
     #[test]
     fn split_scans_match_serial_scans() {
-        for &width in &[1usize, 8, 16, 20, 32, 64] {
+        for &width in &[1usize, 8, 16, 20, 32, 64, 100] {
             // Past the serial prefix, so the parallel remainder always runs.
             let past_prefix = SERIAL_PREFIX_MAX_BYTES / width + 5000;
             for &count in &[33usize, 257, 4096, 20_000, past_prefix] {
