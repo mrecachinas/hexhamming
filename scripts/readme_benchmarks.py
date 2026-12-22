@@ -23,7 +23,19 @@ def rb(n):
 
 
 def best_ns(fn, number):
-    return min(timeit.repeat(fn, number=number, repeat=7)) / number * 1e9
+    calls = number * getattr(fn, "calls", 1)
+    return min(timeit.repeat(fn, number=number, repeat=7)) / calls * 1e9
+
+
+def each(call, queries):
+    """Time ``call`` over different queries."""
+
+    def run():
+        for query in queries:
+            call(query)
+
+    run.calls = len(queries)
+    return run
 
 
 def calibrated(fn):
@@ -332,26 +344,38 @@ def section_widths():
 
 
 def section_catalog():
+    def near(records, width):
+        """A different record each time, with one bit changed."""
+        at = RNG.randrange(len(records) // width) * width
+        query = bytearray(records[at : at + width])
+        query[RNG.randrange(width)] ^= 1 << RNG.randrange(8)
+        return bytes(query)
+
     rows = []
     for width, radii in ((8, (2, 8, 12)), (32, (8, 32))):
         records = rb(width * 1_000_000)
         indexed = h.Catalog(records, width, index=True)
-        target = bytearray(records[123_456 * width : 123_457 * width])
+        # Repeating fewer queries would find all that they touch in the caches.
+        matched = [near(records, width) for _ in range(20_000)]
+        unmatched = [rb(width) for _ in range(20_000)]
         for r in radii:
-            q = bytearray(target)
-            for pos in RNG.sample(range(width * 8), r):
-                q[pos // 8] ^= 1 << (pos % 8)
-            q = bytes(q)
+
+            def free(query, records=records, r=r):
+                h.check_bytes_arrays_best_within_dist(records, query, r)
+
+            def index(query, indexed=indexed, r=r):
+                indexed.best_within(query, r)
+
             rows.append(
                 (
                     f"{width} B, radius {r}",
-                    lambda rec=records, q=q, r=r: h.check_bytes_arrays_best_within_dist(
-                        rec, q, r
-                    ),
-                    lambda cat=indexed, q=q, r=r: cat.best_within(q, r),
+                    each(free, unmatched[:50]),
+                    each(index, matched),
+                    each(index, unmatched[: 20_000 if r <= 8 else 2_000]),
                 )
             )
-    return "catalog", ("1M records", "free function (ns)", "Catalog, index (ns)"), rows
+    header = ("1M records", "free function", "index, 1 bit away", "index, no match")
+    return "catalog", header, rows
 
 
 SECTIONS = [

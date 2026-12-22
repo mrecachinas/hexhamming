@@ -130,7 +130,9 @@ def main():
             h.check_bytes_arrays_all_many_within_dist(catalog, queries, 16, max_dist)
         for i in range(2000):
             offset = (i * 97 % 200_000) * 8
-            query = index_records[offset : offset + 8]
+            query = bytearray(index_records[offset : offset + 8])
+            query[i % 8] ^= i % 3
+            query = bytes(query)
             radius = i % 10
             indexed.best_within(query, radius)
             indexed.first_within(query, radius)

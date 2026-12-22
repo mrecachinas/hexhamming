@@ -263,45 +263,48 @@ and validates the records once and can optionally build a Multi-Index Hashing
 ``Catalog(..., index=False)`` uses the same linear scanners as the free
 functions while avoiding repeated catalog buffer acquisition. ``index=True`` is
 best for large, mostly static catalogs queried repeatedly at small Hamming
-radii, such as near-duplicate lookups on 64- or 256-bit perceptual hashes. For
-each query the catalog estimates whether probing the index or scanning
-linearly is faster. If a query encounters crowded buckets, it switches to
-a scan rather than repeatedly checking the same records. ``index=True``
-requests an index but does not guarantee one: ``has_index`` is false when
-even exact probes are estimated to cost more than a scan (as in the small
-example above), when more than 64 tables are needed, or when the tables
-and temporary placement cursors would exceed 256 MiB. This budget excludes
-the catalog's own copy of the records. Either way the results, including
+radii, such as near-duplicate lookups on 64- or 256-bit perceptual hashes.
+Building the index includes timing a few lookups and scans, and each query then
+uses whichever should be faster. ``best_within`` starts with the closest
+matches and stops when nothing closer is left, so that a near-duplicate is found
+quickly even within a large radius. If a query encounters crowded buckets, it
+switches to a scan rather than repeatedly checking the same records.
+
+``index=True`` requests an index but does not guarantee one: ``has_index`` is
+false when even exact probes are estimated to cost more than a scan (as in the
+small example above), when more than 64 tables are needed, or when the tables
+could exceed 256 MiB. This budget excludes the catalog's own copy of the records
+and about 64 MiB used while building. Either way the results, including
 tie-breaking, are identical to the free functions.
 
-Measured on an Apple M4 Max with 1M records, ``best_within`` for one query
-(the free function scans on every core):
+Measured on an Apple M1 Max with 1M random records, ``best_within`` for a
+different query each time (the free function scans on every core):
 
-======  ======  =============  ===========  ========
-width   radius  free function  indexed      speedup
-======  ======  =============  ===========  ========
-8 B     2       17.3 µs        92 ns        189x
-8 B     8       16.9 µs        1.4 µs       12x
-8 B     12      19.2 µs        18.6 µs      1.0x
-32 B    8       116 µs         143 ns       811x
-32 B    32      94.6 µs        6.1 µs       16x
-======  ======  =============  ===========  ========
+======  ======  =============  =================  ===============
+width   radius  free function  index, 1 bit away  index, no match
+======  ======  =============  =================  ===============
+8 B     2       30 µs          221 ns             170 ns
+8 B     8       30 µs          231 ns             7.9 µs
+8 B     12      29 µs          239 ns             31 µs
+32 B    8       251 µs         533 ns             313 ns
+32 B    32      268 µs         793 ns             40 µs
+======  ======  =============  =================  ===============
 
-At radius 12 on 8-byte records the planner expects probing to cost more than
-a scan, so ``best_within`` scans linearly.
+At radius 12 on 8-byte records, probing every bucket would take longer than a
+scan. ``best_within`` still tries the closest ones before it scans.
 
-Building the index took 24 ms for the 8-byte catalog and 91 ms for the
+Building the index took 10 ms for the 8-byte catalog and 39 ms for the
 32-byte one.
 
-The MIH index uses flat CSR substring tables, not hash maps. For ``N`` records
-and ``m`` substring tables, memory overhead is approximately::
+The MIH index uses flat tables, not hash maps. There is one for each of ``m``
+substrings of ``s`` bits, with a bitmap of the values that occur, an entry for
+each of those, and lists of the records that have one in common::
 
-    sum_j 4 * ((2 ** s_j + 1) + N) bytes
+    2 ** s / 4 + 4 * (values that occur) + 4 * (records that share one) bytes
 
-where ``s_j`` is the bit width of substring ``j``. The planner chooses
-``s_j`` near ``ceil(log2(N)) + 2`` and caps it at 22 bits; this keeps small
-catalogs from allocating oversized tables and bounds million-record 256-bit
-catalog overhead much lower than an uncapped 24-bit plan.
+The planner chooses ``s`` near ``ceil(log2(N)) + 2`` for ``N`` records and caps
+it at 22 bits. A million records take 15 MiB with 8 bytes (3 tables) and 61 MiB
+with 32 bytes (12 tables).
 
 Dense/compact match transport for ``all_within_dist`` uses ``u16``
 distances and ``u32`` indices instead of Python tuples:
