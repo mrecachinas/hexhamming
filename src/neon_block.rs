@@ -179,7 +179,7 @@ impl Block for W8 {
     }
 
     #[inline(always)]
-    unsafe fn visit(
+    unsafe fn visit<const TIGHTENS: bool>(
         &self,
         records: *const u8,
         limit: u64,
@@ -253,7 +253,7 @@ impl<const FULL: bool> Block for Narrow<FULL> {
     }
 
     #[inline(always)]
-    unsafe fn visit(
+    unsafe fn visit<const TIGHTENS: bool>(
         &self,
         records: *const u8,
         limit: u64,
@@ -325,7 +325,7 @@ impl<const C: usize, const FULL: bool> Block for Wide<C, FULL> {
     }
 
     #[inline(always)]
-    unsafe fn visit(
+    unsafe fn visit<const TIGHTENS: bool>(
         &self,
         records: *const u8,
         limit: u64,
@@ -445,7 +445,7 @@ impl Block for Long {
     }
 
     #[inline(always)]
-    unsafe fn visit(
+    unsafe fn visit<const TIGHTENS: bool>(
         &self,
         records: *const u8,
         limit: u64,

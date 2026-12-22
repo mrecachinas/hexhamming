@@ -34,8 +34,9 @@ pub(crate) trait Block: Copy {
 
     unsafe fn distance(&self, record: *const u8) -> u64;
 
-    /// Visits the `RECORDS` records at `records`.
-    unsafe fn visit(
+    /// Visits the `RECORDS` records at `records`. Unless `TIGHTENS`, all of them may
+    /// well be within the limit, and `f` never returns another one.
+    unsafe fn visit<const TIGHTENS: bool>(
         &self,
         records: *const u8,
         limit: u64,
@@ -97,14 +98,17 @@ unsafe fn scan<B: Block, const TIGHTENS: bool>(
         // registers, and only blocks with a record within it have to check for a
         // new one. They must end early enough not to read past the last record.
         while bytes_between(record, end) >= B::RECORDS * width + block.overread() {
-            let next = block.visit(record, limit, |d, lane| f(d, index + lane));
+            let next = block.visit::<TIGHTENS>(record, limit, |d, lane| f(d, index + lane));
             let Some(next) = next else { return };
-            index += B::RECORDS;
-            record = record.add(B::RECORDS * width);
+            // First, so that the compiler sees that this can't be if none matched.
             if TIGHTENS && next != limit {
+                index += B::RECORDS;
+                record = record.add(B::RECORDS * width);
                 limit = next;
                 continue 'limit;
             }
+            index += B::RECORDS;
+            record = record.add(B::RECORDS * width);
         }
         break;
     }

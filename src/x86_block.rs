@@ -118,7 +118,7 @@ impl Block for Short {
     }
 
     #[inline(always)]
-    unsafe fn visit(
+    unsafe fn visit<const TIGHTENS: bool>(
         &self,
         records: *const u8,
         limit: u64,
@@ -175,7 +175,7 @@ impl<const N: usize> Block for Words<N> {
     }
 
     #[inline(always)]
-    unsafe fn visit(
+    unsafe fn visit<const TIGHTENS: bool>(
         &self,
         records: *const u8,
         limit: u64,
@@ -414,7 +414,7 @@ impl<V: Vector> Block for Long<V> {
     }
 
     #[inline(always)]
-    unsafe fn visit(
+    unsafe fn visit<const TIGHTENS: bool>(
         &self,
         records: *const u8,
         limit: u64,
@@ -523,7 +523,7 @@ impl<const WIDTH: usize, const V: usize> Block for Ymm<WIDTH, V> {
     }
 
     #[inline(always)]
-    unsafe fn visit(
+    unsafe fn visit<const TIGHTENS: bool>(
         &self,
         records: *const u8,
         limit: u64,
@@ -557,7 +557,7 @@ impl<const WIDTH: usize, const V: usize> Block for Ymm<WIDTH, V> {
         }
         let lanes = lanes.0.as_flattened();
         let mut next = limit;
-        if within == all {
+        if !TIGHTENS && within == all {
             for (lane, &distance) in lanes.iter().enumerate() {
                 next = f(distance, lane)?;
             }
@@ -688,7 +688,7 @@ impl<const WIDTH: usize> Block for Zmm<WIDTH> {
     }
 
     #[inline(always)]
-    unsafe fn visit(
+    unsafe fn visit<const TIGHTENS: bool>(
         &self,
         records: *const u8,
         limit: u64,
@@ -702,7 +702,8 @@ impl<const WIDTH: usize> Block for Zmm<WIDTH> {
         let mut lanes = Aligned([0u32; 16]);
         _mm512_store_si512(lanes.0.as_mut_ptr().cast(), distances);
         let mut next = limit;
-        if hits == u16::MAX {
+        // For `best`, this would keep vectors alive that every block needs.
+        if !TIGHTENS && hits == u16::MAX {
             for (lane, &distance) in lanes.0.iter().enumerate() {
                 next = f(u64::from(distance), lane)?;
             }
