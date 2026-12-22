@@ -199,8 +199,9 @@ The project uses GitHub Actions with maturin for cross-platform wheel building:
   Windows, trained with `scripts/pgo_train.py`. Releases call it on tags; on a pull request it
   runs only with the `ci:wheels` label and reports PGO vs. plain timings from
   `scripts/pgo_bench.py` in the job summary. Nothing is published from pull requests
-- `Benchmark PR` (`benchmark.yml`): benchmarks every PR against its base branch on x86 and
-  comments the comparison
+- `Benchmark PR` (`benchmark.yml`): benchmarks every PR against its base branch on x86 in three
+  alternating runs and comments the comparison (`scripts/compare_benchmarks.py`), which counts a
+  change only if every run agrees on it
 - `Copilot Setup Steps` (`copilot-setup-steps.yml`): prepares the Copilot cloud agent's
   environment; its ruff pin must match the `lint` job's
 - Builds wheels for Linux (manylinux), macOS, Windows

@@ -1,27 +1,37 @@
 use crate::HEX_LOOKUP;
 
+/// Whether [`validate_pair`] is faster than computing the distance, which
+/// validates as well. Only NEON and AVX2 are: the AVX-512 distance kernel
+/// outruns an AVX2 validator, and SSE and scalar hosts have none.
+#[cfg(any(feature = "python", test))]
+#[inline]
+pub(crate) fn has_fast_validator() -> bool {
+    match crate::current_algo() {
+        #[cfg(target_arch = "aarch64")]
+        crate::ALGO_NATIVE | crate::ALGO_NEON => true,
+        #[cfg(target_arch = "x86_64")]
+        crate::ALGO_AVX2 => is_x86_feature_detected!("avx2"),
+        #[cfg(target_arch = "x86_64")]
+        crate::ALGO_NATIVE => is_x86_feature_detected!("avx2") && !crate::has_avx512_bitalg(),
+        _ => false,
+    }
+}
+
+/// Check that both strings, of equal length and at least 32 characters, are
+/// valid hex. Call only if [`has_fast_validator`].
 #[cfg(any(feature = "python", test))]
 #[inline]
 pub(crate) fn validate_pair(a: &[u8], b: &[u8]) -> Result<(), &'static str> {
-    assert_eq!(a.len(), b.len());
+    assert!(a.len() == b.len() && a.len() >= 32);
     #[cfg(target_arch = "aarch64")]
-    if crate::CURRENT_ALGO.load(std::sync::atomic::Ordering::Relaxed) != crate::ALGO_CLASSIC {
-        return unsafe { crate::neon_simd::validate_pair(a, b) };
-    }
+    let valid = unsafe { crate::neon_simd::is_valid_pair(a, b) };
+    // SAFETY: AVX2 support is detected by the first operand.
     #[cfg(target_arch = "x86_64")]
-    if matches!(
-        crate::CURRENT_ALGO.load(std::sync::atomic::Ordering::Relaxed),
-        crate::ALGO_NATIVE | crate::ALGO_AVX2 | crate::ALGO_AVX512
-    ) && is_x86_feature_detected!("avx2")
-    {
-        return unsafe { crate::x86_simd::validate_pair_avx2(a, b) };
-    }
-    validate_scalar(a, b)
-}
-
-#[cfg(any(feature = "python", test))]
-pub(crate) fn validate_scalar(a: &[u8], b: &[u8]) -> Result<(), &'static str> {
-    if a.iter().chain(b).all(u8::is_ascii_hexdigit) {
+    let valid =
+        is_x86_feature_detected!("avx2") && unsafe { crate::x86_simd::is_valid_pair_avx2(a, b) };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let valid = a.iter().chain(b).all(u8::is_ascii_hexdigit);
+    if valid {
         Ok(())
     } else {
         Err("hex string contains invalid char")

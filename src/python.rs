@@ -1,12 +1,8 @@
-use crate::CURRENT_ALGO;
 use crate::{hamming_distance_string_dispatch, hamming_distance_string_dispatch_with_max};
-#[cfg(target_arch = "x86_64")]
-use crate::{ALGO_AVX2, ALGO_AVX512, ALGO_SSE41};
 
 use std::ffi::CStr;
 use std::marker::PhantomPinned;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 
 use pyo3::buffer::Element;
 use pyo3::exceptions::PyValueError;
@@ -49,7 +45,11 @@ pub(crate) unsafe fn is_byte_buffer(raw: &ffi::Py_buffer, writable: bool) -> boo
         && if raw.format.is_null() {
             writable
         } else {
-            <u8 as Element>::is_compatible_format(CStr::from_ptr(raw.format))
+            // Nearly every exporter says plain "B". Checking that first saves
+            // measuring and parsing the string, a tenth of a short call.
+            let format = raw.format.cast::<u8>();
+            (*format == b'B' && *format.add(1) == 0)
+                || <u8 as Element>::is_compatible_format(CStr::from_ptr(raw.format))
         }
 }
 
@@ -1092,7 +1092,10 @@ fn check_bytes_arrays_all_within_dist_into(
 // §9 + §14: set_algo — delegate to api::set_algorithm
 // ---------------------------------------------------------------------------
 
-/// Change the SIMD algorithm used for calculations.
+/// Change the SIMD algorithm used for calculations in this process.
+///
+/// `"auto"` restores the default, the fastest one this CPU supports. Results
+/// never depend on the choice.
 ///
 /// Returns empty string on success, or error message on failure.
 ///
@@ -1154,25 +1157,6 @@ fn hexhamming(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(not(any(PyPy, GraalPy, RustPython, Py_GIL_DISABLED)))]
     if unsafe { crate::raw_python::register_all(m.as_ptr()) } < 0 {
         return Err(PyErr::fetch(m.py()));
-    }
-
-    // Auto-detect best algorithm on module load
-    #[cfg(target_arch = "x86_64")]
-    {
-        if crate::has_avx512_bitalg() {
-            CURRENT_ALGO.store(ALGO_AVX512, Ordering::Relaxed);
-        } else if is_x86_feature_detected!("avx2") {
-            CURRENT_ALGO.store(ALGO_AVX2, Ordering::Relaxed);
-        } else if is_x86_feature_detected!("sse4.1") {
-            CURRENT_ALGO.store(ALGO_SSE41, Ordering::Relaxed);
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        // LLVM's auto-vectorized native byte loop is faster than the hand-NEON
-        // implementation on Apple Silicon. Hex dispatch still selects NEON.
-        CURRENT_ALGO.store(crate::ALGO_NATIVE, Ordering::Relaxed);
     }
 
     Ok(())

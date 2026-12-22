@@ -114,8 +114,8 @@ pub fn bytes_pairwise_distances_into(
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn neon_pairwise_enabled(element_size: usize) -> bool {
-    use crate::{ALGO_NATIVE, ALGO_NEON, CURRENT_ALGO};
-    let algo = CURRENT_ALGO.load(std::sync::atomic::Ordering::Relaxed);
+    use crate::{ALGO_NATIVE, ALGO_NEON};
+    let algo = crate::current_algo();
     (algo == ALGO_NATIVE || algo == ALGO_NEON)
         && crate::neon_block::has_pairwise_kernel(element_size)
 }
@@ -123,7 +123,7 @@ fn neon_pairwise_enabled(element_size: usize) -> bool {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn x86_pairwise_avx2_enabled() -> bool {
-    let algo = crate::CURRENT_ALGO.load(std::sync::atomic::Ordering::Relaxed);
+    let algo = crate::current_algo();
     matches!(
         algo,
         crate::ALGO_NATIVE | crate::ALGO_AVX2 | crate::ALGO_AVX512

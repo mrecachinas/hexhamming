@@ -339,9 +339,11 @@ unsafe fn hamming_distance_bytes_popcnt(a: &[u8], b: &[u8], max_dist: i64) -> u6
     }
 }
 
+/// Zero in the lanes of `v` that are not hex digits.
 #[cfg(any(feature = "python", test))]
+#[inline]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn validate_pair_avx2(a: &[u8], b: &[u8]) -> Result<(), &'static str> {
+unsafe fn hex_class_avx2(v: __m256i) -> __m256i {
     // Low nibbles 0..9 admit digits (bit 0); 1..6 also admit letters
     // (bit 1). A high-bit input makes PSHUFB return zero.
     let lo = _mm256_broadcastsi128_si256(_mm_setr_epi8(
@@ -350,21 +352,28 @@ pub(crate) unsafe fn validate_pair_avx2(a: &[u8], b: &[u8]) -> Result<(), &'stat
     let hi = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         0, 0, 0, 1, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ));
-    let mut bad = _mm256_setzero_si256();
+    let high = _mm256_and_si256(_mm256_srli_epi16(v, 4), _mm256_set1_epi8(15));
+    _mm256_and_si256(_mm256_shuffle_epi8(lo, v), _mm256_shuffle_epi8(hi, high))
+}
+
+/// Whether both strings, at least 32 characters long, are valid hex.
+#[cfg(any(feature = "python", test))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn is_valid_pair_avx2(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    debug_assert!(b.len() == len && len >= 32);
+    let zero = _mm256_setzero_si256();
+    let mut bad = zero;
     let mut i = 0;
-    while i + 32 <= a.len() {
-        for input in [a, b] {
-            let v = _mm256_loadu_si256(input.as_ptr().add(i).cast());
-            let high = _mm256_and_si256(_mm256_srli_epi16(v, 4), _mm256_set1_epi8(15));
-            let valid = _mm256_and_si256(_mm256_shuffle_epi8(lo, v), _mm256_shuffle_epi8(hi, high));
-            bad = _mm256_or_si256(bad, _mm256_cmpeq_epi8(valid, _mm256_setzero_si256()));
-        }
+    while i < len {
+        // The last chunk may overlap the one before.
+        let at = i.min(len - 32);
+        let a = hex_class_avx2(_mm256_loadu_si256(a.as_ptr().add(at).cast()));
+        let b = hex_class_avx2(_mm256_loadu_si256(b.as_ptr().add(at).cast()));
+        bad = _mm256_or_si256(bad, _mm256_cmpeq_epi8(_mm256_min_epu8(a, b), zero));
         i += 32;
     }
-    if _mm256_movemask_epi8(bad) != 0 {
-        return Err("hex string contains invalid char");
-    }
-    crate::hex::validate_scalar(&a[i..], &b[i..])
+    _mm256_testz_si256(bad, bad) == 1
 }
 
 /// Branchless vectorized hex ASCII → nibble conversion for AVX2.

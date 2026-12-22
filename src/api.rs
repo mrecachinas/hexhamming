@@ -1,7 +1,7 @@
 #[cfg(target_arch = "aarch64")]
 use crate::ALGO_NEON;
 use crate::{
-    hamming_distance_bytes_dispatch, hamming_distance_string_dispatch,
+    best_algo, current_algo, hamming_distance_bytes_dispatch, hamming_distance_string_dispatch,
     select_bytes_kernel_for_width, BytesKernel, ALGO_CLASSIC, ALGO_NATIVE, CURRENT_ALGO,
 };
 #[cfg(target_arch = "x86_64")]
@@ -43,7 +43,7 @@ pub(crate) fn block_backend(width: usize) -> Option<u8> {
     if !matches!(width, 8 | 16 | 32 | 64) {
         return None;
     }
-    let algo = CURRENT_ALGO.load(Ordering::Relaxed);
+    let algo = current_algo();
     #[cfg(target_arch = "aarch64")]
     if matches!(algo, ALGO_NATIVE | ALGO_NEON) {
         return Some(ALGO_NEON);
@@ -356,7 +356,8 @@ fn validate_array_query(big_array: &[u8], small_array: &[u8]) -> Result<(), &'st
 
 /// Calculate the bitwise hamming distance between two equal-length hex strings.
 ///
-/// Automatically uses the best SIMD implementation available (NEON/AVX2/SSE4.1).
+/// Automatically uses the best SIMD implementation available
+/// (NEON/AVX-512/AVX2/SSE4.1).
 ///
 /// # Errors
 /// Returns `Err` if the strings differ in length or contain non-hex characters.
@@ -379,7 +380,8 @@ pub fn hex_hamming_distance(a: &str, b: &str) -> Result<u64, &'static str> {
 
 /// Calculate the bitwise hamming distance between two equal-length byte slices.
 ///
-/// Automatically uses the best SIMD implementation available (NEON/AVX2/SSE4.1).
+/// Automatically uses the best SIMD implementation available
+/// (NEON/AVX-512/AVX2/SSE4.1).
 ///
 /// # Errors
 /// Returns `Err` if the slices differ in length.
@@ -540,17 +542,26 @@ pub fn hex_hamming_distance_pack(a: &str, b: &str) -> Result<u64, &'static str> 
 
 /// Set the SIMD algorithm used for hamming distance calculations.
 ///
+/// The choice applies to the whole process. Results never depend on it.
+///
 /// Valid algorithm names:
+/// - `"auto"` — the fastest one this CPU supports (the default)
 /// - `"avx512"` / `"avx-512"` — AVX-512 BITALG (requires avx512bw + avx512bitalg)
 /// - `"avx2"` / `"avx"` / `"extra"` — AVX2
 /// - `"sse41"` / `"sse"` — SSE4.1
 /// - `"neon"` — ARM NEON (aarch64 only)
-/// - `"native"` / `"popcount"` — platform native
+/// - `"native"` / `"popcount"` — portable loop for bytes, which the compiler
+///   vectorizes as far as the build's baseline CPU allows; hex strings and
+///   fixed-width scans still use SIMD
 /// - `"classic"` — scalar fallback
 ///
 /// Returns `Ok(())` on success, `Err` if the CPU doesn't support the requested algorithm.
 pub fn set_algorithm(algo_name: &str) -> Result<(), &'static str> {
     match algo_name.to_lowercase().as_str() {
+        "auto" => {
+            CURRENT_ALGO.store(best_algo(), Ordering::Relaxed);
+            Ok(())
+        }
         "avx512" | "avx-512" => {
             #[cfg(target_arch = "x86_64")]
             {
