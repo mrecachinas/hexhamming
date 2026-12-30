@@ -124,6 +124,9 @@ source $HOME/.cargo/env
 If tests fail after your changes:
 - Focus only on failures related to your changes
 - Ignore unrelated benchmark timing variations
+- If `cargo test` ends with SIGSEGV or SIGBUS, a kernel read outside of its input: the tests put
+  inputs next to unreadable pages (`src/guard_pages.rs`). Add `-- --test-threads=1` to see in
+  which test. Tests of new kernels should pass their inputs through `guarded` as well
 - Always run the validation scenarios above to verify core functionality
 
 ## Performance Expectations

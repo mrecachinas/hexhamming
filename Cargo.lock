@@ -200,6 +200,7 @@ name = "hexhamming"
 version = "3.0.0"
 dependencies = [
  "criterion",
+ "libc",
  "pyo3",
  "pyo3-build-config",
 ]

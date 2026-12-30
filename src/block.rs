@@ -261,6 +261,7 @@ pub(crate) unsafe fn load_partial(p: *const u8, n: usize) -> u64 {
 pub(crate) mod tests {
     use super::*;
     use crate::api::ArrayScanner;
+    use crate::guard_pages::guarded;
 
     pub(crate) fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
         let mut state = seed;
@@ -326,6 +327,7 @@ pub(crate) mod tests {
             .chunks_exact(width)
             .map(|record| distance(record, query))
             .collect();
+        let (records, query) = (guarded(records), guarded(query));
         let bits = width as i64 * 8;
         let near = NEAR_LIMIT as i64;
         for max_dist in [
@@ -349,17 +351,19 @@ pub(crate) mod tests {
                 .map(|(i, &d)| (d, i))
                 .collect();
             let context = format!("width={width} max_dist={max_dist}, {what}");
-            // SAFETY: the callers checked that the CPU supports these.
-            let (first, best, got) = unsafe {
-                (
-                    (scanner.first)(records, query, max_dist),
-                    (scanner.best)(records, query, max_dist),
-                    (scanner.all)(records, query, max_dist),
-                )
-            };
-            assert_eq!(first, all.first().map(|&(_, i)| i), "first {context}");
-            assert_eq!(best, all.iter().copied().min(), "best {context}");
-            assert_eq!(got, all, "all {context}");
+            for (records, query) in records.iter().zip(&query) {
+                // SAFETY: the callers checked that the CPU supports these.
+                let (first, best, got) = unsafe {
+                    (
+                        (scanner.first)(records, query, max_dist),
+                        (scanner.best)(records, query, max_dist),
+                        (scanner.all)(records, query, max_dist),
+                    )
+                };
+                assert_eq!(first, all.first().map(|&(_, i)| i), "first {context}");
+                assert_eq!(best, all.iter().copied().min(), "best {context}");
+                assert_eq!(got, all, "all {context}");
+            }
         }
     }
 
@@ -374,11 +378,12 @@ pub(crate) mod tests {
         for n in 1..=8 {
             let mut want = [0u8; 8];
             want[..n].copy_from_slice(&bytes[..n]);
-            let exact = bytes[..n].to_vec();
-            assert_eq!(
-                unsafe { load_partial(exact.as_ptr(), n) },
-                u64::from_le_bytes(want)
-            );
+            for exact in guarded(&bytes[..n]) {
+                assert_eq!(
+                    unsafe { load_partial(exact.as_ptr(), n) },
+                    u64::from_le_bytes(want)
+                );
+            }
         }
     }
 }

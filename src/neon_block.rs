@@ -622,6 +622,7 @@ pub(crate) fn pairwise_distances_into(a: &[u8], b: &[u8], width: usize, out: &mu
 mod tests {
     use super::*;
     use crate::block::tests::{check_scanner, distance, pseudo_random, widths};
+    use crate::guard_pages::guarded;
 
     #[test]
     fn scanners_match_oracle() {
@@ -668,13 +669,15 @@ mod tests {
                     .zip(b.chunks_exact(width))
                     .map(|(x, y)| distance(x, y))
                     .collect();
-                let mut out = vec![Slot::uninit(); count];
-                pairwise_distances_into(&a, &b, width, &mut out);
-                let got: Vec<u64> = out
-                    .iter()
-                    .map(|slot| u64::from_le_bytes(unsafe { slot.assume_init() }))
-                    .collect();
-                assert_eq!(got, want, "width={width}");
+                for (a, b) in guarded(&a).iter().zip(&guarded(&b)) {
+                    let mut out = vec![Slot::uninit(); count];
+                    pairwise_distances_into(a, b, width, &mut out);
+                    let got: Vec<u64> = out
+                        .iter()
+                        .map(|slot| u64::from_le_bytes(unsafe { slot.assume_init() }))
+                        .collect();
+                    assert_eq!(got, want, "width={width}");
+                }
             }
         }
         assert!(!has_pairwise_kernel(24));
