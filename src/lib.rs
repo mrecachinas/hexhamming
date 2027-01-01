@@ -25,6 +25,8 @@ mod batch;
 mod block;
 mod catalog;
 mod classic;
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod guard_pages;
 mod hex;
 mod native;
 #[cfg(target_arch = "aarch64")]

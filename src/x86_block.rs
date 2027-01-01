@@ -879,6 +879,7 @@ unsafe fn write_distance<const WIDTH: usize>(a: *const u8, b: *const u8, out: *m
 mod tests {
     use super::*;
     use crate::block::tests::{check_scanner, distance, pseudo_random, widths};
+    use crate::guard_pages::guarded;
     use crate::ALGO_AVX2;
 
     fn has_avx2() -> bool {
@@ -915,15 +916,17 @@ mod tests {
             for count in [0usize, 1, 7, 8, 9, 31] {
                 let a = pseudo_random(WIDTH * count, WIDTH as u64);
                 let b = pseudo_random(WIDTH * count, count as u64);
-                let mut out = vec![Slot::uninit(); count];
-                unsafe { pairwise_avx2_fixed::<WIDTH>(&a, &b, &mut out) };
-                for (i, got) in out.iter().enumerate() {
-                    let at = i * WIDTH..(i + 1) * WIDTH;
-                    assert_eq!(
-                        u64::from_le_bytes(unsafe { got.assume_init() }),
-                        distance(&a[at.clone()], &b[at]),
-                        "width={WIDTH} count={count} index={i}"
-                    );
+                for (a, b) in guarded(&a).iter().zip(&guarded(&b)) {
+                    let mut out = vec![Slot::uninit(); count];
+                    unsafe { pairwise_avx2_fixed::<WIDTH>(a, b, &mut out) };
+                    for (i, got) in out.iter().enumerate() {
+                        let at = i * WIDTH..(i + 1) * WIDTH;
+                        assert_eq!(
+                            u64::from_le_bytes(unsafe { got.assume_init() }),
+                            distance(&a[at.clone()], &b[at]),
+                            "width={WIDTH} count={count} index={i}"
+                        );
+                    }
                 }
             }
         }
