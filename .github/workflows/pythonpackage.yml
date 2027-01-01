@@ -9,6 +9,12 @@ on:
   # a stacked PR series is built and tested against its own base branch.
   pull_request:
 
+concurrency:
+  # Only PR runs share a group. Give main and tag runs distinct groups so
+  # GitHub does not replace a pending run, even with cancellation disabled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     name: Lint
@@ -212,7 +218,8 @@ jobs:
           pip install target/wheels/*.whl
 
       - name: Run tests
-        run: pytest -vls test/
+        # Run each benchmark once as a smoke test; benchmark.yml measures performance.
+        run: pytest -vls test/ --benchmark-disable
 
   sdist:
     if: startsWith(github.ref, 'refs/tags')
