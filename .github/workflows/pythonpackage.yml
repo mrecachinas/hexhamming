@@ -221,6 +221,19 @@ jobs:
         # Run each benchmark once as a smoke test; benchmark.yml measures performance.
         run: pytest -vls test/ --benchmark-disable
 
+  # Single required check: passes only if every job it needs succeeded.
+  ci-ok:
+    if: ${{ always() }}
+    needs: [lint, rust-tests, pool-sanitizers, x86-emulated, build-and-test]
+    runs-on: ubuntu-latest
+    env:
+      NEEDS: ${{ toJSON(needs) }}
+    steps:
+      - name: Check needed jobs
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"
+
   sdist:
     if: startsWith(github.ref, 'refs/tags')
     needs: build-and-test
