@@ -14,13 +14,13 @@ default = ["python"]
 python = ["pyo3", "pyo3-build-config"]
 
 [dependencies]
-pyo3 = { version = "0.29", features = ["extension-module"], optional = true }
+pyo3 = { version = "0.30", features = ["extension-module"], optional = true }
 
 [build-dependencies]
-pyo3-build-config = { version = "0.29", optional = true }
+pyo3-build-config = { version = "0.30", optional = true }
 
 [dev-dependencies]
-criterion = "0.5"
+criterion = "0.8"
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
