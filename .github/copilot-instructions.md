@@ -187,6 +187,10 @@ The project uses GitHub Actions with maturin for cross-platform wheel building:
 - Runs on every pull request (including stacked PRs whose base is not `main`)
 - New runs supersede older build and benchmark runs for the same PR. Builds
   triggered by pushes to main or tags are not deduplicated.
+- CI restores Cargo dependency builds and the checksum-verified Intel SDE archive
+  from caches seeded on `main`. Python jobs, including PR benchmarks, cache pip
+  downloads, not virtual environments. Release wheel builds and publishing
+  do not use these caches.
 - `build-and-test`: ordinary PRs test every supported CPython and PyPy on Linux,
   and the oldest and newest CPython on macOS and Windows. Pushes to main, tags,
   the weekly run, manual dispatch, and PRs with `ci:full` run the full matrix.
