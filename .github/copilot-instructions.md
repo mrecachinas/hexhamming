@@ -188,6 +188,17 @@ run it on an otherwise idle machine and paste whole tables rather than editing n
 ### CI/CD Information
 The project uses GitHub Actions with maturin for cross-platform wheel building:
 - Runs on every pull request (including stacked PRs whose base is not `main`)
+- New runs supersede older build and benchmark runs for the same PR. Builds
+  triggered by pushes to main or tags are not deduplicated.
+- CI restores Cargo dependency builds and the checksum-verified Intel SDE archive
+  from caches seeded on `main`. Python jobs, including PR benchmarks, cache pip
+  downloads, not virtual environments. Release wheel builds and publishing
+  do not use these caches.
+- `build-and-test`: ordinary PRs test every supported CPython and PyPy on Linux,
+  and the oldest and newest CPython on macOS and Windows. Pushes to main, tags,
+  the weekly run, manual dispatch, and PRs with `ci:full` run the full matrix.
+  The Python matrix uses `--benchmark-disable` to run each
+  benchmark once as a smoke test without collecting timings.
 - `lint`: `ruff check`, `ruff format --check`, `cargo fmt --check`
 - `rust-tests`: `cargo test --no-default-features --release` on Linux, macOS, and Windows;
   SIMD tests skip instruction sets the runner lacks, and the job logs which were available
@@ -204,7 +215,8 @@ The project uses GitHub Actions with maturin for cross-platform wheel building:
   `scripts/pgo_bench.py` in the job summary. Nothing is published from pull requests
 - `Benchmark PR` (`benchmark.yml`): benchmarks every PR against its base branch on x86 in three
   alternating runs and comments the comparison (`scripts/compare_benchmarks.py`), which counts a
-  change only if every run agrees on it
+  change only if every run agrees on it. Use `workflow_dispatch`, not `push`,
+  for ad-hoc benchmark workflows.
 - `Copilot Setup Steps` (`copilot-setup-steps.yml`): prepares the Copilot cloud agent's
   environment; its ruff pin must match the `lint` job's
 - Builds wheels for Linux (manylinux), macOS, Windows

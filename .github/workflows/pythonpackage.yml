@@ -8,6 +8,16 @@ on:
   # Run on every pull request, not only those targeting main, so each layer of
   # a stacked PR series is built and tested against its own base branch.
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  # Only PR runs share a group. Give main and tag runs distinct groups so
+  # GitHub does not replace a pending run, even with cancellation disabled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
@@ -20,6 +30,8 @@ jobs:
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: "3.14"
+          cache: pip
+          cache-dependency-path: .github/workflows/pythonpackage.yml
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -54,6 +66,12 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-tests-${{ matrix.os }}-${{ runner.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       # SIMD tests skip backends the runner cannot execute, so record which
       # instruction sets were available for this run.
       - name: Report CPU
@@ -87,6 +105,12 @@ jobs:
         with:
           toolchain: nightly
           components: rust-src, miri
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: pool-sanitizers-x86_64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: ThreadSanitizer
         env:
@@ -132,22 +156,47 @@ jobs:
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: "3.14"
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
 
+      # Emulation changes how the tests run, not how they compile.
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: x86-emulated-${{ runner.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.cpu == 'nhm' }}
+
+      - name: Restore Intel SDE archive
+        id: sde-cache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sde.tar.xz
+          key: sde-${{ runner.os }}-${{ runner.arch }}-${{ env.SDE_RELEASE }}-${{ env.SDE_SHA256 }}
+
       - name: Install Intel SDE
         run: |
           archive="$RUNNER_TEMP/sde.tar.xz"
-          curl -fsSL --retry 3 -o "$archive" "https://downloadmirror.intel.com/924984/$SDE_RELEASE.tar.xz" ||
-            curl -fsSL --retry 3 -o "$archive" "https://github.com/petarpetrovt/setup-sde/releases/download/binaries/$SDE_RELEASE.tar.xz"
+          if [ ! -f "$archive" ]; then
+            curl -fsSL --retry 3 -o "$archive" "https://downloadmirror.intel.com/924984/$SDE_RELEASE.tar.xz" ||
+              curl -fsSL --retry 3 -o "$archive" "https://github.com/petarpetrovt/setup-sde/releases/download/binaries/$SDE_RELEASE.tar.xz"
+          fi
           echo "$SDE_SHA256  $archive" | sha256sum -c -
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$SDE_RELEASE" >> "$GITHUB_PATH"
           # SDE injects into the child process via ptrace.
           sudo sysctl -w kernel.yama.ptrace_scope=0
+
+      - name: Save Intel SDE archive
+        if: github.ref == 'refs/heads/main' && matrix.cpu == 'nhm' && steps.sde-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/sde.tar.xz
+          key: ${{ steps.sde-cache.outputs.cache-primary-key }}
 
       - name: Build
         run: |
@@ -182,6 +231,18 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        # Ordinary PRs test only the oldest and newest CPython on macOS and Windows.
+        exclude: >-
+          ${{ fromJSON((github.event_name != 'pull_request' ||
+          contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[]' ||
+          '[
+            {"os":"macos-latest","python-version":"3.11"},
+            {"os":"macos-latest","python-version":"3.12"},
+            {"os":"macos-latest","python-version":"3.13"},
+            {"os":"windows-latest","python-version":"3.11"},
+            {"os":"windows-latest","python-version":"3.12"},
+            {"os":"windows-latest","python-version":"3.13"}
+          ]') }}
         include:
           # Releases ship PyPy wheels for Linux, so PyPy must keep building.
           - os: ubuntu-latest
@@ -194,11 +255,19 @@ jobs:
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: python-build-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.python-version }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install maturin and test dependencies
         run: |
@@ -212,7 +281,21 @@ jobs:
           pip install target/wheels/*.whl
 
       - name: Run tests
-        run: pytest -vls test/
+        # Run each benchmark once as a smoke test; benchmark.yml measures performance.
+        run: pytest -vls test/ --benchmark-disable
+
+  # Single required check: passes only if every job it needs succeeded.
+  ci-ok:
+    if: ${{ always() }}
+    needs: [lint, rust-tests, pool-sanitizers, x86-emulated, build-and-test]
+    runs-on: ubuntu-latest
+    env:
+      NEEDS: ${{ toJSON(needs) }}
+    steps:
+      - name: Check needed jobs
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"
 
   sdist:
     if: startsWith(github.ref, 'refs/tags')
