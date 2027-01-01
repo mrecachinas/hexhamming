@@ -187,7 +187,10 @@ The project uses GitHub Actions with maturin for cross-platform wheel building:
 - Runs on every pull request (including stacked PRs whose base is not `main`)
 - New runs supersede older build and benchmark runs for the same PR. Builds
   triggered by pushes to main or tags are not deduplicated.
-- `build-and-test`: the Python matrix uses `--benchmark-disable` to run each
+- `build-and-test`: ordinary PRs test every supported CPython and PyPy on Linux,
+  and the oldest and newest CPython on macOS and Windows. Pushes to main, tags,
+  the weekly run, manual dispatch, and PRs with `ci:full` run the full matrix.
+  The Python matrix uses `--benchmark-disable` to run each
   benchmark once as a smoke test without collecting timings.
 - `lint`: `ruff check`, `ruff format --check`, `cargo fmt --check`
 - `rust-tests`: `cargo test --no-default-features --release` on Linux, macOS, and Windows;

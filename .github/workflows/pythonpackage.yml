@@ -8,6 +8,10 @@ on:
   # Run on every pull request, not only those targeting main, so each layer of
   # a stacked PR series is built and tested against its own base branch.
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
 
 concurrency:
   # Only PR runs share a group. Give main and tag runs distinct groups so
@@ -188,6 +192,18 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        # Ordinary PRs test only the oldest and newest CPython on macOS and Windows.
+        exclude: >-
+          ${{ fromJSON((github.event_name != 'pull_request' ||
+          contains(github.event.pull_request.labels.*.name, 'ci:full')) && '[]' ||
+          '[
+            {"os":"macos-latest","python-version":"3.11"},
+            {"os":"macos-latest","python-version":"3.12"},
+            {"os":"macos-latest","python-version":"3.13"},
+            {"os":"windows-latest","python-version":"3.11"},
+            {"os":"windows-latest","python-version":"3.12"},
+            {"os":"windows-latest","python-version":"3.13"}
+          ]') }}
         include:
           # Releases ship PyPy wheels for Linux, so PyPy must keep building.
           - os: ubuntu-latest
